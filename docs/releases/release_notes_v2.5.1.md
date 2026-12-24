@@ -86,5 +86,11 @@ Rechte-Hand und 185 statt 215 für Kingpin (`mission_enemies.py`) wäre er etwa 
 
 ## Ausliefern
 1. **Bot:** im Bot-Manager holen und neu starten. Die neue Tabelle legt er selbst an.
-2. **Backend:** Portainer → Stack `kartenbot-web` aktualisieren (Web 1.5.1).
-3. **Oberfläche:** `web/static/` als ZIP in WebHafen laden, dann Strg+F5.
+2. **Backend (Web 1.5.1):** Portainer → *local* → Stacks → `kartenbot-web` → *Pull and redeploy*
+   → *Update*.
+3. **Oberfläche:** `web/static/` als ZIP in WebHafen über „ZIP hochladen“ laden und beide Fragen mit
+   OK bestätigen, dann Strg+F5.
+4. **Altes Dashboard (Port 7859):** in Portainer stoppen. Kartenbot Web kann seit 1.5.0 alles, was es
+   konnte. Mit seiner alten Einstellung kann es die Datenbank sperren, dann startet der Bot nicht mehr.
+   Wer es behalten will, legt den Stack mit der neuen `website/docker-compose.yml` neu an und gibt
+   `KARTENBOT_DIR` an.
