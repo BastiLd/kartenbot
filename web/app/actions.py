@@ -13,7 +13,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 
-from . import cards, database, schema, sicherung
+from . import cards, database, karteneditor, schema, sicherung
 
 MAX_AMOUNT = 1_000_000     # Schutz vor Vertippern ("10000000 statt 100")
 
@@ -180,7 +180,7 @@ def adjust_card(*, user_id, card_name: str, amount: int, remove: bool) -> dict:
 
 
 def adjust_rarity_group(*, user_id, rarity: str, remove: bool) -> dict:
-    gruppen = cards.rarities()
+    gruppen = cards.rarities(karteneditor.abweichungen())
     key = str(rarity or "").strip().lower()
     if key not in gruppen:
         raise ActionError(f"Die Seltenheit „{rarity}“ gibt es nicht. "

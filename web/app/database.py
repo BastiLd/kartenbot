@@ -6,7 +6,12 @@ Verbindung, serialisiert über ein Lock. Alle Abfragen sind parametrisiert.
 """
 from __future__ import annotations
 
+import errno
+import logging
+import os
+import shutil
 import sqlite3
+import stat
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,16 +23,81 @@ class WebDBError(Exception):
     """DB-Fehler, wird als saubere Fehlermeldung an die Oberfläche gereicht."""
 
 
+def _raeume_falsche_ordner(db_path: Path) -> None:
+    """Nimmt leere Ordner weg, die wie die Nebendateien der Datenbank heißen.
+
+    SQLite legt neben kartenbot.db noch -wal und -shm an und löscht sie wieder,
+    sobald die Datenbank sauber geschlossen ist. Das alte Dashboard bindet die
+    beiden einzeln ein. Startet es, während der Bot steht, fehlen sie gerade -
+    und Docker legt an ihrer Stelle ORDNER an. Ab da öffnet niemand mehr die
+    Datenbank, auch der Bot nicht ("unable to open database file"). An den
+    Daten selbst ist dabei nichts kaputt.
+
+    rmdir entfernt ausschließlich leere Ordner. Liegt wider Erwarten etwas
+    darin, bleibt der Ordner stehen und die Meldung sagt, was zu tun ist.
+    """
+    for endung in ("-wal", "-shm"):
+        ordner = Path(f"{db_path}{endung}")
+        if not ordner.is_dir():
+            continue
+        try:
+            ordner.rmdir()
+        except FileNotFoundError:
+            continue                    # eine andere Anfrage war schneller
+        except OSError as exc:
+            grund = "Er ist nicht leer" if exc.errno == errno.ENOTEMPTY else exc.strerror
+            raise WebDBError(
+                f"Neben der Datenbank des Bots liegt ein Ordner namens „{ordner.name}“. "
+                "Solange es ihn gibt, geht die Datenbank nicht auf, auch beim Bot nicht. "
+                f"Das Backend konnte ihn nicht entfernen: {grund}.") from exc
+        logging.warning("Leeren Ordner %s entfernt, er hat die Datenbank blockiert. "
+                        "Vermutlich stammt er vom alten Dashboard.", ordner)
+
+
+def _lage(db_path: Path) -> str:
+    """Wie sieht es im Ordner der Datenbank aus? Nur fürs Protokoll."""
+    zeilen = []
+    for pfad in (db_path.parent, db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        try:
+            info = pfad.stat()
+        except OSError as exc:
+            zeilen.append(f"  {pfad}: {exc.strerror}")
+            continue
+        zeilen.append(f"  {pfad}: {stat.filemode(info.st_mode)} {info.st_uid}:{info.st_gid}, "
+                      f"{info.st_size} Bytes")
+    schreibbar = "ja" if os.access(db_path.parent, os.W_OK) else "nein"
+    frei = shutil.disk_usage(db_path.parent).free // 1024 ** 2
+    zeilen.append(f"  Ordner beschreibbar: {schreibbar}, frei: {frei} MB")
+    return "\n".join(zeilen)
+
+
+def _nicht_offen(exc: sqlite3.Error) -> WebDBError:
+    db_path = Path(config.DB_PATH)
+    logging.error("Datenbank geht nicht auf: %s\n%s", exc, _lage(db_path))
+    return WebDBError(f"Die Datenbank des Bots lässt sich nicht öffnen ({exc}). "
+                      "Mehr dazu steht in Portainer im Protokoll von „kartenbot-web“.")
+
+
 def _connect(readonly: bool) -> sqlite3.Connection:
     db_path = Path(config.DB_PATH)
     if not db_path.exists():
         raise WebDBError(f"Datenbank nicht gefunden: {db_path}")
+    _raeume_falsche_ordner(db_path)
     if readonly:
         con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5.0)
     else:
         con = sqlite3.connect(str(db_path), timeout=10.0)
-        con.execute("PRAGMA busy_timeout = 10000")
-        con.execute("PRAGMA foreign_keys = ON")
+    try:
+        if not readonly:
+            con.execute("PRAGMA busy_timeout = 10000")
+            con.execute("PRAGMA foreign_keys = ON")
+        # connect() fasst die Datei noch gar nicht richtig an. Erst dieser
+        # Zugriff zeigt, ob sie wirklich aufgeht - sonst käme der Fehler
+        # irgendwo mitten in einer Abfrage hoch.
+        con.execute("PRAGMA schema_version").fetchone()
+    except sqlite3.Error:
+        con.close()
+        raise
     con.row_factory = sqlite3.Row
     return con
 
@@ -40,7 +110,7 @@ def read_connection():
     try:
         con = _connect(readonly=True)
     except sqlite3.Error as exc:
-        raise WebDBError(f"DB-Verbindung fehlgeschlagen: {exc}") from exc
+        raise _nicht_offen(exc) from exc
     try:
         yield con
     finally:
@@ -53,7 +123,7 @@ def write_connection():
         try:
             con = _connect(readonly=False)
         except sqlite3.Error as exc:
-            raise WebDBError(f"DB-Verbindung fehlgeschlagen: {exc}") from exc
+            raise _nicht_offen(exc) from exc
         try:
             yield con
             con.commit()

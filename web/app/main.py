@@ -11,6 +11,7 @@ zusätzlich die passende Netzstufe. Discord-Aktionen laufen je nach Einstellung
 from __future__ import annotations
 
 import logging
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,8 +21,8 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import (actions, audit, auth, cards, config, database, discordapi,
-               gegnerversionen, jobs, kikampf, logparse, missionen, names,
+from . import (actions, aktualisierung, audit, auth, betrieb, cards, config,
+               database, discordapi, gegnerversionen, jobs, kikampf, logparse, missionen, names,
                netguard, ollama, queries, roles, schema, karteneditor,
                settings, sicherung)
 
@@ -30,15 +31,28 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 app = FastAPI(title="Kartenbot Web", docs_url=None, redoc_url=None, openapi_url=None)
 
 
+_tabellen_fertig = False
+
+
 @app.on_event("startup")
-def _startup() -> None:
-    """Fehlende Tabellen anlegen. Läuft auch dann sauber, wenn die Datenbank
-    noch gar nicht existiert — dann meldet sich später jeder Endpunkt sauber."""
+def _tabellen_anlegen() -> None:
+    """Fehlende Tabellen anlegen, einmal je Programmstart.
+
+    Geht die Datenbank gerade nicht auf, läuft das Backend trotzdem weiter und
+    jeder Endpunkt meldet sich sauber. Bräche es hier ab, würde Docker es
+    endlos neu starten, und auf der Anmeldeseite stünde nur „502“ statt des
+    Grundes. Nachgeholt wird es beim nächsten Aufruf der Seite (auth_status).
+    """
+    global _tabellen_fertig
+    if _tabellen_fertig:
+        return
     try:
         with database.write_connection() as con:
             schema.init_schema(con)
-    except database.WebDBError:
-        pass
+    except (database.WebDBError, sqlite3.Error) as exc:
+        logging.error("Die Tabellen der Website fehlen noch: %s", exc)
+    else:
+        _tabellen_fertig = True
 
 
 # --------------------------------------------------------------------------
@@ -95,6 +109,7 @@ def _secure_cookie(request: Request) -> bool:
 
 @app.get("/api/auth/status")
 def auth_status(request: Request):
+    _tabellen_anlegen()         # tut nur etwas, wenn es beim Start nicht ging
     return auth.status(request)
 
 
@@ -109,6 +124,10 @@ def auth_password(body: PasswordBody, request: Request, response: Response):
         audit.record(actor="unbekannt", action="login.fehlgeschlagen", ok=False,
                      client_ip=request.client.host if request.client else None)
         raise HTTPException(401, "Falsches Passwort.")
+    # Ohne Datenbank bliebe die Seite nach dem Anmelden leer. Dann soll der
+    # Grund hier stehen, wo man ihn sieht.
+    with database.read_connection():
+        pass
     stage = auth.STAGE_PASSWORD if auth.discord_configured() else auth.STAGE_FULL
     auth.issue_cookie(response, auth.new_session(stage), _secure_cookie(request))
     return {"ok": True, "stage": stage, "discord_required": auth.discord_configured()}
@@ -178,8 +197,19 @@ def auth_owner_reset(request: Request, caller: auth.Caller = Depends(auth.requir
 # --------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    """Bewusst ohne Anmeldung: nur die Aussage „das Backend antwortet"."""
-    return {"ok": True, "version": config.VERSION}
+    """Bewusst ohne Anmeldung: nur, ob das Backend antwortet und ob es an die
+    Datenbank kommt. Den Grund nennen die Anmeldeseite und das Protokoll."""
+    try:
+        with database.read_connection():
+            datenbank = True
+    except database.WebDBError:
+        datenbank = False
+    return {"ok": True, "version": config.VERSION, "datenbank": datenbank}
+
+
+@app.get("/api/update-check")
+async def api_update_check(_: auth.Caller = Depends(auth.require_login)):
+    return await aktualisierung.pruefe()
 
 
 @app.get("/api/overview")
@@ -219,15 +249,12 @@ async def api_player(user_id: str, _: auth.Caller = Depends(auth.require_login))
 
 @app.get("/api/cards")
 def api_cards(_: auth.Caller = Depends(auth.require_login)):
-    # Mit den gespeicherten Änderungen: Der Editor soll zeigen, was der Bot
-    # benutzt — sonst überschreibt das nächste Speichern die letzte Änderung.
-    try:
-        aenderungen = {name: e["aenderungen"] for name, e in karteneditor.alle().items()}
-    except Exception:                                              # noqa: BLE001
-        logging.exception("Kartenänderungen nicht lesbar - Katalog ohne sie")
-        aenderungen = {}
-    return {"verfuegbar": cards.available(), "karten": cards.catalog_aktuell(aenderungen),
-            "seltenheiten": {k: len(v) for k, v in cards.rarities().items()}}
+    # Mit den eigenen Änderungen darüber. Ohne sie stünde nach dem Speichern
+    # wieder der alte Wert im Feld - und das nächste Speichern machte die
+    # Änderung unbemerkt rückgängig.
+    geaendert = karteneditor.abweichungen()
+    return {"verfuegbar": cards.available(), "karten": cards.catalog(geaendert),
+            "seltenheiten": {k: len(v) for k, v in cards.rarities(geaendert).items()}}
 
 
 # --------------------------------------------------------------------------
@@ -352,18 +379,15 @@ def api_missionen(_: auth.Caller = Depends(auth.require_login)):
 
 @app.get("/api/statistics")
 def api_statistics(range: str = "30d", _: auth.Caller = Depends(auth.require_login)):
-    daten = queries.statistics(range if range in queries.RANGES else "30d")
-    # Die Adresse der ausfuehrlichen Statistik kommt aus den Einstellungen -
-    # so laesst sie sich aendern, ohne die Oberflaeche neu auszuliefern.
-    daten["dashboard_url"] = settings.get("dashboard.url").strip()
-    return daten
+    return queries.statistics(range if range in queries.RANGES else "30d")
 
 
 @app.get("/api/logs")
 def api_logs(limit: int = 300, level: str = "", search: str = "",
              _: auth.Caller = Depends(auth.require_login)):
-    return {"zeilen": logparse.read_lines(limit=min(max(limit, 1), 2000),
-                                          level=level.upper() if level else "", search=search)}
+    """Das Protokoll des Bots, neueste Zeile zuerst. ``level`` darf mehrere
+    Stufen nennen, durch Komma getrennt."""
+    return logparse.read_log(limit=min(max(limit, 1), 2000), level=level, search=search)
 
 
 @app.get("/api/guild-settings")
@@ -376,6 +400,93 @@ def api_guild_settings(guild_id: str | None = None,
 def api_audit(limit: int = 100, guild_id: str | None = None,
               _: auth.Caller = Depends(auth.require_login)):
     return {"eintraege": audit.recent(limit=min(max(limit, 1), 500), guild_id=guild_id)}
+
+
+# --------------------------------------------------------------------------
+# Laufender Betrieb
+# --------------------------------------------------------------------------
+class SitzungBody(BaseModel):
+    session_id: str
+
+
+class ThreadBody(BaseModel):
+    thread_id: str
+
+
+class AufraeumenBody(BaseModel):
+    was: str
+
+
+class HandelspostenBody(BaseModel):
+    code: str
+
+
+@app.get("/api/betrieb")
+async def api_betrieb(_: auth.Caller = Depends(auth.require_login)):
+    daten = betrieb.uebersicht()
+    daten["namen"] = await names.aufloesen(betrieb.personen(daten), nachladen=False)
+    return daten
+
+
+@app.post("/api/betrieb/sitzung/beenden")
+def api_sitzung_beenden(body: SitzungBody, request: Request,
+                        caller: auth.Caller = Depends(auth.require_login)):
+    ergebnis = betrieb.sitzung_beenden(body.session_id)
+    audit.record(actor=caller.actor, action="sitzung.beendet",
+                 target=f"Sitzung {ergebnis['session_id']}", client_ip=_ip(request))
+    return ergebnis
+
+
+@app.post("/api/betrieb/thread/abhaken")
+async def api_thread_abhaken(body: ThreadBody, request: Request,
+                             caller: auth.Caller = Depends(auth.require_login)):
+    """Nur den Eintrag schließen. In Discord bleibt der Thread stehen."""
+    ergebnis = await betrieb.thread_schliessen(body.thread_id, in_discord=False)
+    audit.record(actor=caller.actor, action="thread.abgehakt",
+                 target=f"Thread {ergebnis['thread_id']}", client_ip=_ip(request))
+    return ergebnis
+
+
+@app.post("/api/betrieb/thread/loeschen")
+async def api_thread_loeschen(body: ThreadBody, request: Request,
+                              caller: auth.Caller = Depends(auth.require_critical)):
+    """Den Thread auch in Discord löschen. Das lässt sich nicht zurücknehmen,
+    deshalb nur aus dem Heimnetz — wie alle Eingriffe in Discord."""
+    ergebnis = await betrieb.thread_schliessen(body.thread_id, in_discord=True)
+    audit.record(actor=caller.actor, action="thread.geloescht",
+                 target=f"Thread {ergebnis['thread_id']}", client_ip=_ip(request))
+    return ergebnis
+
+
+@app.post("/api/betrieb/aufraeumen")
+def api_aufraeumen(body: AufraeumenBody, request: Request,
+                   caller: auth.Caller = Depends(auth.require_login)):
+    ergebnis = betrieb.aufraeumen(body.was, actor=caller.actor)
+    audit.record(actor=caller.actor, action="betrieb.aufgeraeumt", target=body.was,
+                 detail=f"{ergebnis['entfernt']} Einträge", client_ip=_ip(request))
+    return ergebnis
+
+
+@app.post("/api/betrieb/handelsposten/loeschen")
+def api_handelsposten_loeschen(body: HandelspostenBody, request: Request,
+                               caller: auth.Caller = Depends(auth.require_login)):
+    ergebnis = betrieb.handelsposten_loeschen(body.code, actor=caller.actor)
+    audit.record(actor=caller.actor, action="handelsposten.geloescht",
+                 target=f"Angebot {ergebnis['code']}", detail=ergebnis["karte"],
+                 client_ip=_ip(request))
+    return ergebnis
+
+
+@app.get("/api/protokoll/waehrung")
+def api_protokoll_waehrung(limit: int = 100,
+                           _: auth.Caller = Depends(auth.require_login)):
+    return {"eintraege": betrieb.dust_protokoll(min(max(limit, 1), 500))}
+
+
+@app.get("/api/protokoll/dashboard")
+def api_protokoll_dashboard(limit: int = 100,
+                            _: auth.Caller = Depends(auth.require_login)):
+    return {"eintraege": betrieb.altes_protokoll(min(max(limit, 1), 500))}
 
 
 # --------------------------------------------------------------------------
@@ -1168,5 +1279,10 @@ def statische_datei(dateiname: str):
     return FileResponse(ziel)
 
 
+# Die Bilder der Missionsgegner liegen in einem Unterordner. Den liefert die
+# Route oben absichtlich nicht aus, also bekommt er einen eigenen Weg.
+if (STATIC_DIR / "missionen").exists():
+    app.mount("/missionen", StaticFiles(directory=str(STATIC_DIR / "missionen")),
+              name="missionen")
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

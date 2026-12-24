@@ -34,7 +34,7 @@ function dauer(sekunden) {
   if (!sekunden && sekunden !== 0) return '—';
   const s = Math.max(0, Math.floor(sekunden));
   const t = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
-  if (t) return `${t} Tage, ${h} Std.`;
+  if (t) return `${t} ${t === 1 ? 'Tag' : 'Tagen'}, ${h} Std.`;    // steht immer hinter „seit“
   if (h) return `${h} Std., ${m} Min.`;
   return `${m} Min.`;
 }
@@ -43,7 +43,7 @@ function bytes(value) {
   const einheiten = ['B', 'KB', 'MB', 'GB'];
   let n = Number(value || 0), i = 0;
   while (n >= 1024 && i < einheiten.length - 1) { n /= 1024; i += 1; }
-  return `${n.toFixed(i ? 1 : 0)} ${einheiten[i]}`;
+  return `${n.toLocaleString('de-DE', { maximumFractionDigits: i ? 1 : 0 })} ${einheiten[i]}`;
 }
 
 function zeitpunkt(wert) {
@@ -53,8 +53,54 @@ function zeitpunkt(wert) {
   return d.toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' });
 }
 
+/* Wie lange etwas her ist. Der genaue Zeitpunkt steht beim Überfahren da. */
+function vorWieLange(epoch) {
+  if (!epoch) return '—';
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - epoch));
+  const text = s < 60 ? 'gerade eben'
+    : s < 3600 ? `vor ${Math.floor(s / 60)} Min.`
+      : s < 86400 ? `vor ${Math.floor(s / 3600)} Std.`
+        : s < 172800 ? 'vor 1 Tag' : `vor ${Math.floor(s / 86400)} Tagen`;
+  return `<span title="${esc(zeitpunkt(epoch))}">${text}</span>`;
+}
+
+/* In die Zwischenablage. Die Seite läuft im Heimnetz ohne https, und dort
+   gibt der Browser navigator.clipboard nicht frei - deshalb der zweite Weg. */
+async function kopiere(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const feld = document.createElement('textarea');
+      feld.value = text;
+      feld.style.cssText = 'position:fixed;top:0;opacity:0';
+      document.body.appendChild(feld);
+      feld.select();
+      const ok = document.execCommand('copy');
+      feld.remove();
+      if (!ok) throw new Error('abgelehnt');
+    }
+    toast('Kopiert.', 'ok');
+  } catch {
+    toast('Der Browser lässt das Kopieren hier nicht zu.', 'bad');
+  }
+}
+
 /** Zentrale Stelle für alle Anfragen ans Backend.
  *  Fehler kommen als verständlicher deutscher Text zurück, nie als Code. */
+/* Vor dem Backend steht der WebHafen. Antwortet er selbst, hilft eine
+   Fehlernummer niemandem - nur der Hinweis, wo man nachsehen muss. */
+function ohneBackend(status) {
+  if (status === 502 || status === 504) {
+    return 'Das Backend antwortet nicht. Prüfe in Portainer, ob „kartenbot-web“ läuft. '
+      + 'Läuft es, stimmt im WebHafen das API-Ziel nicht.';
+  }
+  if (status === 404 || status === 405) {
+    return 'Im WebHafen fehlt bei dieser Website das API-Ziel, also die Adresse des Backends.';
+  }
+  return '';
+}
+
 async function api(pfad, optionen = {}) {
   const einstellungen = { credentials: 'same-origin', headers: {}, ...optionen };
   if (einstellungen.json !== undefined) {
@@ -69,13 +115,11 @@ async function api(pfad, optionen = {}) {
   } catch (_) {
     throw new Error('Das Backend ist nicht erreichbar. Läuft der Dienst noch?');
   }
-  if (antwort.status === 401) {
+  // Beim Anmelden selbst heißt 401 „falsches Passwort" und nicht „abgelaufen".
+  if (antwort.status === 401 && !String(pfad).startsWith('/api/auth/')) {
+    schliesseDialog();
     zeigeAnmeldung();
-    // Bei der Anmeldung selbst weiss der Server besser, was los war
-    // ("Falsches Passwort.") - dort kommt unten seine Meldung durch.
-    if (!String(pfad).startsWith('/api/auth/')) {
-      throw new Error('Die Sitzung ist abgelaufen. Bitte neu anmelden.');
-    }
+    throw new Error('Die Sitzung ist abgelaufen. Bitte neu anmelden.');
   }
   const text = await antwort.text();
   let daten = null;
@@ -85,7 +129,10 @@ async function api(pfad, optionen = {}) {
     // weder für den Benutzer noch für den, der es reparieren soll.
     const wo = String(pfad).split('?')[0];
     const roh = (text || '').trim().slice(0, 160);
+    // Das Backend selbst schreibt immer etwas dazu. Eine leere Antwort kommt
+    // von davor.
     throw new Error((daten && (daten.error || daten.detail))
+      || (!roh && ohneBackend(antwort.status))
       || `Fehler ${antwort.status} bei ${wo}${roh ? ` — ${roh}` : ''}`);
   }
   return daten;
@@ -95,6 +142,7 @@ async function api(pfad, optionen = {}) {
 function toast(text, art = '', aktion = null) {
   const box = document.createElement('div');
   box.className = `toast ${art}`;
+  if (art === 'bad') box.setAttribute('role', 'alert');
   box.innerHTML = `<span aria-hidden="true">${art === 'bad' ? '⚠' : art === 'ok' ? '✓' : 'ℹ'}</span>
     <span class="t-main">${esc(text)}</span>`;
   if (aktion) {
@@ -108,13 +156,27 @@ function toast(text, art = '', aktion = null) {
   setTimeout(() => box.remove(), aktion ? (STATE.undoSekunden * 1000) : 5200);
 }
 
+/* Manche Knöpfe brauchen eine Weile. Solange sind sie gesperrt - sonst löst
+   ein ungeduldiger zweiter Klick dasselbe noch einmal aus. */
+async function gesperrt(knopf, arbeit) {
+  if (knopf.disabled) return undefined;
+  knopf.disabled = true;
+  try { return await arbeit(); } finally { knopf.disabled = false; }
+}
+
 function fehler(e) { toast(e && e.message ? e.message : String(e), 'bad'); }
 
 /* ---------------------------------------------------------------- Dialog -- */
-function dialog({ titel, inhalt, knoepfe = [], breit = false }) {
+let _dialogZu = null;       // was beim Schließen noch zu tun ist
+let _dialogVorher = null;   // wohin der Fokus danach zurückkehrt
+
+function dialog({ titel, inhalt, knoepfe = [], breit = false, beimSchliessen = null }) {
   const modal = $('#modal');
+  if (modal.hidden) _dialogVorher = document.activeElement;
+  _dialogZu = beimSchliessen;
   $('#modalTitle').textContent = titel;
   $('#modalBody').innerHTML = inhalt;
+  $('#modalBody').scrollTop = 0;
   const fuss = $('#modalFoot');
   fuss.innerHTML = '';
   knoepfe.forEach((k) => {
@@ -124,23 +186,89 @@ function dialog({ titel, inhalt, knoepfe = [], breit = false }) {
     b.addEventListener('click', () => k.run ? k.run(schliesseDialog) : schliesseDialog());
     fuss.appendChild(b);
   });
-  $('.modal-box').style.width = breit ? 'min(920px, 100%)' : 'min(680px, 100%)';
+  $('.modal-box').style.width = breit ? 'min(920px, 100%)' : '';
   modal.hidden = false;
-  setTimeout(() => { const f = $('#modalBody input, #modalBody select, #modalBody textarea'); if (f) f.focus(); }, 30);
+  sperreRollen();
+  // Auf dem Handy klappte mit einem Feld sofort die Tastatur auf und
+  // verdeckte den halben Dialog.
+  const mitMaus = window.matchMedia('(hover: hover)').matches;
+  const feld = mitMaus && $('#modalBody input, #modalBody select, #modalBody textarea');
+  (feld || $('.modal-box')).focus({ preventScroll: true });
   return modal;
 }
-function schliesseDialog() { $('#modal').hidden = true; }
+
+function schliesseDialog() {
+  if ($('#modal').hidden) return;
+  $('#modal').hidden = true;
+  sperreRollen();
+  const danach = _dialogZu;
+  _dialogZu = null;
+  if (_dialogVorher && _dialogVorher.isConnected) _dialogVorher.focus({ preventScroll: true });
+  if (danach) danach();
+}
+
+/* Hinter einem offenen Fenster soll die Seite stehen bleiben. */
+function sperreRollen() {
+  const offen = !$('#modal').hidden || !$('#palette').hidden
+    || $('#sidebar').classList.contains('open');
+  document.documentElement.style.overflow = offen ? 'hidden' : '';
+}
+
+/* Mit Tab im Fenster bleiben, statt dahinter auf der Seite zu landen. */
+function halteFokus(e, rahmen) {
+  const ziele = $$('button, input, select, textarea, a[href], summary', rahmen)
+    .filter((el) => !el.disabled && el.offsetParent !== null);
+  if (!ziele.length) return;
+  const [erstes, letztes] = [ziele[0], ziele[ziele.length - 1]];
+  const drin = rahmen.contains(document.activeElement);
+  if (e.shiftKey && (!drin || document.activeElement === erstes
+      || document.activeElement === rahmen)) { e.preventDefault(); letztes.focus(); }
+  else if (!e.shiftKey && (!drin || document.activeElement === letztes)) {
+    e.preventDefault(); erstes.focus();
+  }
+}
+
+/* Nach einem Text fragen. Gibt null zurück, wenn abgebrochen wurde. */
+function frageText({ titel, beschriftung, knopfText = 'Übernehmen', wert = '' }) {
+  return new Promise((aufloesen) => {
+    let ergebnis = null;
+    const fertig = (zu) => {
+      const text = $('#frageText').value.trim();
+      if (!text) { $('#frageText').focus(); return; }
+      ergebnis = text;
+      zu();
+    };
+    dialog({
+      titel,
+      inhalt: `<label class="field"><span>${esc(beschriftung)}</span>
+        <input id="frageText" value="${esc(wert)}" autocomplete="off"></label>`,
+      knoepfe: [
+        { label: 'Abbrechen', art: 'ghost' },
+        { label: knopfText, art: 'primary', run: fertig },
+      ],
+      beimSchliessen: () => aufloesen(ergebnis),
+    });
+    $('#frageText').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); fertig(schliesseDialog); }
+    });
+  });
+}
 
 /** Sicherheitsabfrage mit Vorschau: erst zeigen, was passiert, dann fragen. */
 function bestaetige({ titel, vorschau = '', warnung, knopfText = 'Ja, ausführen', gefahr = true }) {
   return new Promise((aufloesen) => {
+    // Auch ✕, Esc und ein Klick daneben sind eine Antwort: nein.
+    let antwort = false;
     dialog({
       titel,
-      inhalt: `${warnung ? `<div class="notice warn" style="margin-bottom:16px">${warnung}</div>` : ''}${vorschau}`,
+      inhalt: `${warnung ? `<div class="notice warn">${warnung}</div>` : ''}
+        ${vorschau ? `<div ${warnung ? 'style="margin-top:16px"' : ''}>${vorschau}</div>` : ''}`,
       knoepfe: [
-        { label: 'Abbrechen', art: 'ghost', run: (zu) => { zu(); aufloesen(false); } },
-        { label: knopfText, art: gefahr ? 'danger' : 'primary', run: (zu) => { zu(); aufloesen(true); } },
+        { label: 'Abbrechen', art: 'ghost' },
+        { label: knopfText, art: gefahr ? 'danger' : 'primary',
+          run: (zu) => { antwort = true; zu(); } },
       ],
+      beimSchliessen: () => aufloesen(antwort),
     });
   });
 }
@@ -152,16 +280,22 @@ const STATE = {
   guildId: localStorage.getItem('kbweb.guild') || '',
   auth: null,
   undoSekunden: 10,
-  jobTimer: null,
-  cache: {},
+  auftragLauf: 0,     // zählt hoch, damit immer nur ein Auftrag verfolgt wird
   namen: {},          // Discord-ID -> Name, einmal geholt und dann wiederverwendet
   rollen: {},         // Rollen-ID -> Name, dito
   kanaele: {},        // Kanal-ID -> Name, dito
   quellen: { karte: [], rolle: [], mitglied: [], frei: [] },  // fuer die Auswahlfelder
   kartenAnsicht: localStorage.getItem('kbweb.kartenAnsicht') || 'liste',
   kartenBereich: localStorage.getItem('kbweb.kartenBereich') || 'helden',  // helden | schurken
+  zeitraum: '30d',      // Statistik
+  offenerSpieler: null, // Discord-ID der aufgeschlagenen Person
   offeneKarte: null,    // Name der gross gezeigten Karte
   offenerSchurke: null, // Name des gross gezeigten Missionsgegners
+  kartenFilter: { suche: '', seltenheit: '' },   // bleibt beim Zurückgehen stehen
+  schurkenFilter: { op: '', rolle: '', suche: '' },
+  kartenHoehe: 0,       // wie weit die Liste gerollt war
+  betrieb: { sitzungen: 'offen', threads: 'offen', handel: '' },
+  protokoll: { art: 'bot', stufe: '', suche: '', anzahl: 200 },
 };
 
 /* ------------------------------------------------------------------ Namen -- */
@@ -175,13 +309,13 @@ function merkeNamen(paare) {
 
 /* Fehlende Namen nachladen und die Stellen im Text danach still ersetzen. */
 async function ladeNamenNach(ids) {
-  const offen = [...new Set(ids)].filter((i) => i && !STATE.namen[i]);
+  const offen = [...new Set(ids)].filter((i) => i && !STATE.namen[i]).slice(0, 200);
   if (!offen.length) return;
   try {
     const d = await api('/api/names', { json: { ids: offen } });
     merkeNamen(d.namen);
     // Alles, was schon gezeichnet ist, nachträglich auffrischen.
-    $$('[data-person]').forEach((el) => {
+    $$('.person[data-person]').forEach((el) => {
       const name = STATE.namen[el.dataset.person];
       if (name) el.innerHTML = personInhalt(el.dataset.person, name);
     });
@@ -230,6 +364,27 @@ const AKTION_TEXT = {
   'login.fehlgeschlagen': 'Anmeldung fehlgeschlagen',
   'login.fremdes_konto': 'fremdes Konto abgewiesen',
   'rollen.angewendet': 'Rollen geändert',
+  'rollen.gesetzt': 'Rollen vergeben',
+  'rollen.entfernt': 'Rollen entzogen',
+  'karte.geaendert': 'Karte geändert',
+  'karte.zurueckgesetzt': 'Karte zurückgesetzt',
+  'testlauf.gestartet': 'Testlauf gestartet',
+  'testlauf.beurteilt': 'Testlauf von der KI beurteilt',
+  'kikampf.gestartet': 'Kontrollkampf gestartet',
+  'gegnerversion.angelegt': 'Gegner-Version angelegt',
+  'gegnerversion.geaendert': 'Gegner-Version geändert',
+  'gegnerversion.kopiert': 'Gegner-Version kopiert',
+  'gegnerversion.geloescht': 'Gegner-Version gelöscht',
+  'gegnerversion.aktiviert': 'Gegner-Version ausgewählt',
+  'gegnerversion.gelernt': 'Gegner-Version hat gelernt',
+  'gegnerversion.verlernt': 'Gelerntes verworfen',
+  'funktion.geschaltet': 'Funktion geschaltet',
+  'analyse.gestartet': 'Server-Analyse gestartet',
+  'sitzung.beendet': 'Sitzung beendet',
+  'thread.abgehakt': 'Thread abgehakt',
+  'thread.geloescht': 'Thread in Discord gelöscht',
+  'betrieb.aufgeraeumt': 'Aufgeräumt',
+  'handelsposten.geloescht': 'Angebot gelöscht',
   'schalter.gesetzt': 'Schalter gesetzt',
 };
 
@@ -237,6 +392,54 @@ function aktionText(schluessel) {
   // Unbekanntes lieber roh zeigen als verschlucken - dann sieht man wenigstens,
   // dass hier etwas fehlt.
   return AKTION_TEXT[schluessel] || schluessel;
+}
+
+/* Dasselbe für die Ereignisse, die der Bot aufzeichnet. */
+const EREIGNIS_TEXT = {
+  command_used: 'Befehl benutzt',
+  attack_used: 'Angriff',
+  fight_started: 'Kampf begonnen',
+  fight_result: 'Kampf beendet',
+  hero_selected: 'Held gewählt',
+  mission_wave_started: 'Missionswelle begonnen',
+  upgrade_applied: 'Karte verbessert',
+  fight_feedback_bug: 'Fehler gemeldet',
+  fight_feedback_no_bug: 'Kampf ohne Fehler bestätigt',
+  fight_feedback_log_dm: 'Kampfprotokoll zugeschickt',
+  fight_feedback_thread_closed: 'Kampf-Thread geschlossen',
+  admin_bot_status_changed: 'Bot-Status geändert',
+  admin_card_grant: 'Karte vergeben (Admin)',
+  admin_card_revoke: 'Karte entzogen (Admin)',
+  admin_dust_action: 'Infinitydust gebucht (Admin)',
+  admin_stats_export: 'Statistik exportiert (Admin)',
+  lifecycle_ready: 'Bot gestartet',
+  lifecycle_resumed: 'Verbindung wieder da',
+  lifecycle_disconnect: 'Verbindung verloren',
+  lifecycle_presence_restored: 'Bot-Status wiederhergestellt',
+};
+function ereignisText(typ) { return EREIGNIS_TEXT[typ] || typ || '?'; }
+
+const ART_TEXT = { fight_pvp: 'Kampf gegen Mitspieler', fight_bot: 'Kampf gegen den Bot',
+                   mission: 'Mission', fight: 'Kampf', challenge: 'Herausforderung' };
+function artText(art) { return ART_TEXT[art] || art || '?'; }
+
+const STATUS_TEXT = {
+  active: ['läuft', 'ok'], running: ['läuft', 'ok'], pending: ['wartet', 'warn'],
+  completed: ['beendet', ''], done: ['fertig', 'ok'], finished: ['beendet', ''],
+  accepted: ['angenommen', 'ok'], declined: ['abgelehnt', ''], expired: ['abgelaufen', ''],
+  cancelled: ['abgebrochen', 'warn'], failed: ['fehlgeschlagen', 'bad'],
+  deleted: ['gelöscht', ''], closed: ['geschlossen', ''], archived: ['archiviert', ''],
+};
+function statusText(status) { return (STATUS_TEXT[status] || [status || '?'])[0]; }
+function statusTag(status) {
+  const [text, art] = STATUS_TEXT[status] || [status || '?', ''];
+  return `<span class="tag ${art}">${esc(text)}</span>`;
+}
+
+/* Servernamen kommen von Discord. Ohne Token bleibt die Nummer stehen. */
+function serverName(id) {
+  const g = STATE.guilds.find((x) => String(x.id) === String(id));
+  return g ? g.name : `Server ${id}`;
 }
 
 /* Kanalnamen merken - dieselbe Idee wie bei Rollen. */
@@ -267,11 +470,14 @@ function personInhalt(id, name) {
   return `<span class="p-name">${esc(name)}</span><span class="p-id mono">${esc(id)}</span>`;
 }
 
-/* Eine Person darstellen: Name groß, ID klein daneben. */
-function person(id) {
-  if (!id) return '';
-  return `<span class="person" data-person="${esc(id)}" title="${esc(id)}"
-    >${personInhalt(id, STATE.namen[id])}</span>`;
+/* Eine Person darstellen: Name groß, ID klein daneben. Ein Klick darauf zeigt
+   überall auf der Seite alles zu dieser Person. In Zeilen, die selbst schon
+   anklickbar sind, geht das nicht - dafür gibt es `fest`. */
+function person(id, { fest = false } = {}) {
+  if (!id || id === '0') return '<span class="muted">unbekannt</span>';
+  const tag = fest ? 'span' : 'button';
+  return `<${tag} class="person" ${fest ? '' : 'type="button" data-spieler'} data-person="${esc(id)}"
+    title="${fest ? esc(id) : `Alles zu dieser Person (${esc(id)})`}">${personInhalt(id, STATE.namen[id])}</${tag}>`;
 }
 
 /* Personenfeld mit Ausklapp-Pfeil und Vorschlagsliste darunter.
@@ -280,9 +486,14 @@ function person(id) {
    Hier steht beim Tippen sofort darunter, wer gemeint sein könnte — und der
    Pfeil rechts zeigt die Liste auch ohne Eingabe, zum Durchschauen.
    Bedienbar auch ohne Maus: Pfeiltasten, Enter, Escape. */
-function auswahlFeld(id, platzhalter = 'Name oder ID', quelle = 'person') {
-  return `<div class="pfeld" data-pfeld data-quelle="${esc(quelle)}">
+function auswahlFeld(id, platzhalter = 'Name oder ID', quelle = 'person',
+                     { filter = false, wert = '', name = '' } = {}) {
+  // filter: Das Feld siebt eine Liste direkt darunter. Dort würden die
+  // Vorschläge beim Tippen genau das verdecken, was man sehen will - sie
+  // kommen deshalb nur über den Pfeil.
+  return `<div class="pfeld" data-pfeld data-quelle="${esc(quelle)}" ${filter ? 'data-filter' : ''}>
     <input id="${id}" class="pfeld-eingabe" placeholder="${esc(platzhalter)}"
+           value="${esc(wert)}" ${name ? `aria-label="${esc(name)}"` : ''}
            autocomplete="off" role="combobox" aria-expanded="false"
            aria-controls="${id}-liste">
     <button type="button" class="pfeld-pfeil" tabindex="-1"
@@ -336,10 +547,13 @@ function bindeNamensvorschlaege(wurzel) {
     let treffer = [];
     let aktiv = -1;
     let warten = null;
-    let suchlauf = 0;          // nur die neueste Suche darf die Liste zeigen
-    let waehltGerade = false;
+    let anfrage = 0;            // nur die Antwort auf die letzte Eingabe zählt
+    let ausgewaehlt = false;    // gerade kommt der Text aus der Liste
+    const filter = 'filter' in feld.dataset;
 
     const zu = () => {
+      clearTimeout(warten);
+      anfrage += 1;
       liste.hidden = true;
       eingabe.setAttribute('aria-expanded', 'false');
       aktiv = -1;
@@ -347,7 +561,8 @@ function bindeNamensvorschlaege(wurzel) {
 
     const zeichneListe = () => {
       if (!treffer.length) {
-        liste.innerHTML = '<div class="pfeld-leer">Nichts gefunden.</div>';
+        liste.innerHTML = `<div class="pfeld-leer">${art === 'person' && !eingabe.value.trim()
+          ? 'Tippe einen Namen, dann erscheinen hier Vorschläge.' : 'Nichts gefunden.'}</div>`;
       } else {
         liste.innerHTML = treffer.map((t, i) => `
           <div class="pfeld-treffer ${i === aktiv ? 'aktiv' : ''}" role="option"
@@ -367,41 +582,50 @@ function bindeNamensvorschlaege(wurzel) {
       eingabe.value = t.name;
       if (t.id) eingabe.dataset.id = t.id; else delete eingabe.dataset.id;
       if (art === 'person' && t.id) merkeNamen({ [t.id]: t.name });
-      clearTimeout(warten);
-      suchlauf++;
       zu();
       // Suchfelder filtern eine Liste darunter - die muss jetzt nachziehen.
-      // Der eigene Handler unten wuerde dabei die eben gesetzte ID loeschen.
-      waehltGerade = true;
+      // Das eigene Suchen setzt dabei aus: Es würde die gewählte ID wieder
+      // löschen und die Liste gleich noch einmal aufklappen.
+      ausgewaehlt = true;
       eingabe.dispatchEvent(new Event('input', { bubbles: true }));
-      waehltGerade = false;
+      ausgewaehlt = false;
       eingabe.dispatchEvent(new Event('change', { bubbles: true }));
     };
 
     const suche = async (text) => {
-      const meiner = ++suchlauf;
+      const meine = ++anfrage;
       try {
-        const gefunden = await QUELLEN[art](text);
-        if (meiner !== suchlauf) return;
-        treffer = gefunden;
+        const neu = await QUELLEN[art](text);
+        if (meine !== anfrage) return;
+        treffer = neu;
         aktiv = -1;
         zeichneListe();
-      } catch { zu(); }
+      } catch { if (meine === anfrage) zu(); }
     };
 
     eingabe.addEventListener('input', () => {
-      if (waehltGerade) return;
+      if (ausgewaehlt) return;
       delete eingabe.dataset.id;
+      if (filter) { zu(); return; }
       const text = eingabe.value.trim();
       clearTimeout(warten);
       if (!text && art === 'person') { zu(); return; }
       warten = setTimeout(() => suche(text), art === 'person' ? 180 : 0);
     });
 
-    pfeil.addEventListener('click', () => {
+    // Pfeil und Liste nehmen dem Feld den Fokus nicht weg. Sonst schlösse sich
+    // die Liste kurz nach dem Aufklappen gleich wieder, und mit der Maus am
+    // Rollbalken ebenso.
+    [pfeil, liste].forEach((el) => el.addEventListener('mousedown', (e) => e.preventDefault()));
+
+    pfeil.addEventListener('click', (e) => {
+      e.preventDefault();       // der Pfeil sitzt in der Beschriftung des Feldes
       if (!liste.hidden) { zu(); return; }
-      eingabe.focus();
-      suche(eingabe.value.trim());
+      // Auf dem Handy nur stöbern: Mit dem Fokus käme die Tastatur und
+      // verdeckte die Liste.
+      if (window.matchMedia('(hover: hover)').matches) eingabe.focus();
+      // Im Filterfeld steht oft schon Text. Zum Stöbern soll trotzdem alles da sein.
+      suche(filter ? '' : eingabe.value.trim());
     });
 
     eingabe.addEventListener('keydown', (e) => {
@@ -411,25 +635,30 @@ function bindeNamensvorschlaege(wurzel) {
       }
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
+        if (!treffer.length) return;
         aktiv += e.key === 'ArrowDown' ? 1 : -1;
         if (aktiv < 0) aktiv = treffer.length - 1;
         if (aktiv >= treffer.length) aktiv = 0;
         zeichneListe();
         const el = $('.pfeld-treffer.aktiv', liste);
         if (el) el.scrollIntoView({ block: 'nearest' });
-      } else if (e.key === 'Enter' && aktiv >= 0) {
-        e.preventDefault(); waehle(aktiv);
+      } else if (e.key === 'Enter' && treffer.length) {
+        // Nichts angesteuert? Dann ist der oberste Vorschlag gemeint.
+        e.preventDefault(); waehle(Math.max(aktiv, 0));
       } else if (e.key === 'Escape') {
+        e.stopPropagation();      // nur die Liste zu, nicht das Fenster dahinter
         zu();
       }
     });
 
     liste.addEventListener('mousedown', (e) => {
       const zeile = e.target.closest('[data-i]');
-      if (zeile) { e.preventDefault(); waehle(Number(zeile.dataset.i)); }
+      if (zeile) waehle(Number(zeile.dataset.i));
     });
 
-    eingabe.addEventListener('blur', () => setTimeout(zu, 120));
+    eingabe.addEventListener('blur', () => setTimeout(() => {
+      if (document.activeElement !== eingabe) zu();
+    }, 120));
   });
 }
 
@@ -442,12 +671,14 @@ function personWert(feld) {
 
 const TABS = {
   uebersicht:    { titel: 'Übersicht',            hinweis: 'Zustand des Bots und die wichtigsten Zahlen.' },
+  betrieb:       { titel: 'Live-Betrieb',         hinweis: 'Was gerade läuft, was wartet und was sich aufräumen lässt.' },
   spieler:       { titel: 'Spieler',              hinweis: 'Karten, Infinitydust und Units geben oder nehmen.' },
   karten:        { titel: 'Karten',               hinweis: 'Der komplette Kartenkatalog des Spiels.' },
   statistik:     { titel: 'Statistiken',          hinweis: 'Auswertungen über Kämpfe, Befehle und Einladungen.' },
   rollen:        { titel: 'Rollen & Mitglieder',  hinweis: 'Discord-Rollen vergeben und Mitglieder verwalten.', braucht: 'guild' },
   analyse:       { titel: 'Server-Analyse',       hinweis: 'Chat-Verlauf auswerten und Mitglieder einordnen.',  braucht: 'guild' },
-  steuerung:     { titel: 'Bot-Steuerung',        hinweis: 'Alle Schalter des Bots an einer Stelle.' },
+  steuerung:     { titel: 'Bot-Steuerung',        hinweis: 'Alle Schalter des Bots an einer Stelle.', braucht: 'guild' },
+  protokolle:    { titel: 'Protokolle',           hinweis: 'Meldungen des Bots und alles, was über die Website gemacht wurde.' },
   einstellungen: { titel: 'Einstellungen',        hinweis: 'Zugang, KI, Ausführung und Darstellung.' },
 };
 
@@ -455,6 +686,7 @@ const TABS = {
 function zeigeAnmeldung() {
   $('#app').hidden = true;
   $('#gate').hidden = false;
+  schliesseMenue();
 }
 
 async function pruefeAnmeldung() {
@@ -527,22 +759,47 @@ function gehZu(tab, options = {}) {
   if (!TABS[tab]) tab = 'uebersicht';
   STATE.tab = tab;
   location.hash = `#/${tab}`;
-  $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  $$('.nav-item').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tab === tab);
+    if (b.dataset.tab === tab) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
+  });
   $$('.tab').forEach((s) => s.classList.toggle('active', s.dataset.tab === tab));
   $('#pageTitle').textContent = TABS[tab].titel;
   $('#pageHint').textContent = TABS[tab].hinweis;
-  $('#guildWrap').hidden = TABS[tab].braucht !== 'guild';
-  $('#sidebar').classList.remove('open');
+  document.title = `${TABS[tab].titel} · Kartenbot`;
+  $('#guildWrap').hidden = !TABS[tab].braucht;
+  schliesseMenue();
   $('#content').focus({ preventScroll: true });
-  zeichne(tab, options);
+  window.scrollTo(0, 0);      // jeder Bereich beginnt oben
+  return zeichne(tab, options);
 }
 
-async function zeichne(tab, options = {}) {
+function schliesseMenue() {
+  $('#sidebar').classList.remove('open');
+  sperreRollen();
+}
+
+/* Je Bereich läuft immer nur ein Zeichnen auf einmal. Wer schnell hinter-
+   einander klickt, bekommt am Ende das Ergebnis des letzten Klicks - und
+   nicht das der langsamsten Antwort. */
+const _laeufe = {};
+function zeichne(tab, options = {}) {
+  const lauf = _laeufe[tab] || (_laeufe[tab] = { nummer: 0, kette: Promise.resolve() });
+  const meine = ++lauf.nummer;
+  lauf.kette = lauf.kette.then(() => (meine === lauf.nummer ? _zeichne(tab, options) : null));
+  return lauf.kette;
+}
+
+async function _zeichne(tab, options) {
   const ziel = $(`.tab[data-tab="${tab}"]`);
+  const offene = options.leise ? $$('details[open][data-merke]', ziel).map((d) => d.dataset.merke) : [];
+  const hoehen = options.leise ? $$('.rollbar[id]', ziel).map((el) => [el.id, el.scrollTop]) : [];
   if (!options.leise) {
     ziel.innerHTML = `<div class="panel"><div class="skeleton" style="width:35%"></div>
       <div class="skeleton"></div><div class="skeleton" style="width:70%"></div></div>`;
   }
+  $('#refresh').classList.add('laedt');
   try {
     await RENDER[tab](ziel, options);
     // Zentral nach jedem Zeichnen: jedes Personenfeld bekommt seine
@@ -551,12 +808,43 @@ async function zeichne(tab, options = {}) {
     bindeNamensvorschlaege(ziel);
     const offen = $$('[data-person]', ziel).map((el) => el.dataset.person);
     if (offen.length) ladeNamenNach(offen);
+    // Beim stillen Auffrischen bleibt aufgeklappt, was aufgeklappt war.
+    $$('details[data-merke]', ziel).forEach((d) => {
+      if (offene.includes(d.dataset.merke)) d.open = true;
+    });
+    hoehen.forEach(([id, wert]) => { const el = document.getElementById(id); if (el) el.scrollTop = wert; });
   } catch (e) {
+    // Ein stilles Auffrischen, das scheitert, soll nichts wegwischen.
+    if (options.leise) return;
     ziel.innerHTML = `<div class="notice bad"><strong>Das hat nicht geklappt.</strong><br>${esc(e.message)}
-      <div style="margin-top:12px"><button class="btn sm" id="retry">Noch einmal versuchen</button></div></div>`;
-    const r = $('#retry', ziel);
-    if (r) r.addEventListener('click', () => zeichne(tab));
+      <div style="margin-top:12px"><button class="btn sm" data-nochmal>Noch einmal versuchen</button></div></div>`;
+    $('[data-nochmal]', ziel).addEventListener('click', () => zeichne(tab));
+  } finally {
+    $('#refresh').classList.remove('laedt');
   }
+}
+
+/* Diese Bereiche zeigen, was gerade passiert, und frischen sich selbst auf.
+   Aber nur, wenn dabei niemand gestört wird. */
+const SELBST_FRISCH = ['uebersicht', 'betrieb', 'protokolle'];
+function frischeAuf() {
+  if (!SELBST_FRISCH.includes(STATE.tab) || document.hidden || $('#app').hidden) return;
+  if (!$('#modal').hidden || !$('#palette').hidden) return;
+  const ziel = $(`.tab[data-tab="${STATE.tab}"]`);
+  if (ziel.contains(document.activeElement) && document.activeElement.matches('input, select, textarea')) return;
+  if (String(window.getSelection())) return;          // gerade wird Text markiert
+  zeichne(STATE.tab, { leise: true });
+}
+
+/* Von überall her: alles zu einer Person zeigen. */
+async function oeffneSpieler(id) {
+  if (STATE.tab !== 'spieler') await gehZu('spieler');
+  const feld = $('#spSuche');
+  if (!feld) return;
+  feld.value = STATE.namen[id] || id;
+  feld.dataset.id = id;
+  $('#spGo').click();
+  window.scrollTo({ top: 0 });
 }
 
 /* ================================ Bereiche ================================ */
@@ -584,29 +872,52 @@ RENDER.uebersicht = async (ziel) => {
         <div class="panel-head"><h2>Zuletzt passiert</h2>
           <p class="muted">Die letzten Ereignisse aus dem Spiel.</p></div>
         ${d.letzte_aktionen.length ? d.letzte_aktionen.slice(0, 12).map((e) => `
-          <div class="bar-row">
-            <span class="name">${esc(e.event_type)}${e.command_name ? ` · ${esc(e.command_name)}` : ''}</span>
-            <span class="val">${zeitpunkt(e.created_at)}</span>
-          </div>`).join('') : leer('Noch keine Ereignisse aufgezeichnet.')}
+          ${zeile(`${e.actor_user_id && e.actor_user_id !== '0' ? `${person(e.actor_user_id)} · ` : ''}
+            ${esc(ereignisText(e.event_type))}${
+            e.command_name ? ` <span class="mono">/${esc(e.command_name)}</span>` : ''}`,
+            `<span class="muted">${vorWieLange(e.created_at)}</span>`)}`).join('') : leer('Noch keine Ereignisse aufgezeichnet.')}
       </div>
 
       <div class="panel">
         <div class="panel-head"><h2>Technik</h2></div>
         <div class="bar-row"><span class="name">Datenbankgröße</span><span class="val">${bytes(d.db_groesse)}</span></div>
-        <div class="bar-row"><span class="name">Aktive Sitzungen</span><span class="val">${num(z.sitzungen)}</span></div>
+        <div class="bar-row"><span class="name">Laufende Kämpfe und Missionen</span><span class="val">${num(z.sitzungen)}</span></div>
         <div class="bar-row"><span class="name">Server mit Einstellungen</span><span class="val">${num(z.server)}</span></div>
         <div class="bar-row"><span class="name">Letztes Lebenszeichen</span><span class="val">${zeitpunkt(d.letzter_lebenszeichen)}</span></div>
         ${d.log.letzte_fehler.length ? `
           <h3 style="margin-top:18px">Letzte Fehlermeldungen</h3>
           ${d.log.letzte_fehler.map((f) => `
-            <details class="info-row" style="margin-top:8px">
-              <summary><span class="tag bad">${esc(f.stufe)}</span>
-                <span class="mono">${esc(f.zeit)}</span></summary>
-              <div class="why mono">${esc(f.text)}</div>
-            </details>`).join('')}` : ''}
+            <details class="info-row" style="margin-top:8px" data-merke="f${f.epoch}">
+              <summary><span class="tag bad">Fehler</span>
+                <span style="flex:1 1 160px;min-width:0;overflow-wrap:anywhere">${esc(f.text)}</span>
+                <span class="muted rechts">${vorWieLange(f.epoch)}</span></summary>
+              <div class="why">${zeitpunkt(f.epoch)}
+                ${f.verlauf ? `<div class="verlauf">${esc(f.verlauf)}</div>` : ''}</div>
+            </details>`).join('')}
+          <button class="btn sm" id="zuProtokoll" style="margin-top:6px">Alle Meldungen ansehen</button>` : ''}
       </div>
     </div>`;
+
+  const mehr = $('#zuProtokoll', ziel);
+  if (mehr) mehr.addEventListener('click', () => {
+    STATE.protokoll = { ...STATE.protokoll, art: 'bot', stufe: 'fehler', suche: '' };
+    gehZu('protokolle');
+  });
 };
+
+/* Eine Zeile: links der Inhalt, rechts Zeit und Knöpfe. */
+function zeile(text, rechts = '') {
+  return `<div class="zeile"><div class="zeile-text">${text}</div>
+    ${rechts ? `<div class="zeile-rechts">${rechts}</div>` : ''}</div>`;
+}
+
+/* Mehrere Knöpfe nebeneinander, von denen genau einer gilt. */
+function umschalter(name, wahl, eintraege) {
+  return `<div class="umschalter" role="group">${eintraege.map(([wert, text, zahl]) =>
+    `<button class="btn sm ${wert === wahl ? 'primary' : 'ghost'}" data-${name}="${esc(wert)}"
+      aria-pressed="${wert === wahl}">${esc(text)}${
+      zahl === undefined ? '' : ` <span class="zahl">${num(zahl)}</span>`}</button>`).join('')}</div>`;
+}
 
 function stat(label, wert, sub = '', art = '') {
   return `<div class="stat ${art}"><div class="label">${esc(label)}</div>
@@ -633,13 +944,13 @@ RENDER.spieler = async (ziel) => {
         <p class="muted">Name oder Discord-ID eingeben — du bekommst alles zu dieser Person.</p></div>
       <div class="form-row">
         <label class="field"><span>Name oder Discord-ID</span>
-          ${personenFeld('spSuche', 'z. B. Basti oder 965593518745731152')}</label>
-        <div style="display:flex;align-items:flex-end"><button class="btn primary" id="spGo">Anzeigen</button></div>
+          ${personenFeld('spSuche', 'z. B. Basti')}</label>
+        <div class="neben-feld"><button class="btn primary" id="spGo">Anzeigen</button></div>
       </div>
-      <div id="spDetail" style="margin-top:20px"></div>
+      <div id="spDetail"></div>
     </div>
 
-    <div class="panel">
+    <div class="panel" id="aktPanel">
       <div class="panel-head"><h2>Geben und nehmen</h2>
         <p class="muted">Wirkt sofort in der Datenbank des Bots — genau wie die Befehle im Discord.</p></div>
       <div class="form-row">
@@ -661,9 +972,9 @@ RENDER.spieler = async (ziel) => {
           <input id="aktMenge" type="number" min="1" value="1"></label>
       </div>
       <div id="aktEmpfaenger" class="chips" hidden></div>
-      <details style="margin-top:10px">
-        <summary class="muted" style="cursor:pointer">Viele auf einmal — Liste einfügen</summary>
-        <div style="margin-top:10px">
+      <details class="info-row" style="margin-top:14px">
+        <summary>Viele auf einmal — Liste einfügen</summary>
+        <div class="why">
           <textarea id="aktListe" rows="4" placeholder="Eine ID oder ein Name je Zeile"></textarea>
           <div class="form-actions" style="margin-top:8px">
             <button class="btn sm" id="aktListeUebernehmen">Zur Liste hinzufügen</button>
@@ -682,11 +993,6 @@ RENDER.spieler = async (ziel) => {
       ${bestenliste('Meiste Units', d.top_units)}
     </div>`;
 
-  // Namen zu allen IDs in den Ranglisten nachladen, die noch fehlen.
-  ladeNamenNach(Object.values(d).flatMap((v) => Array.isArray(v)
-    ? v.map((z) => z && z.user_id).filter(Boolean) : []));
-  bindeNamensvorschlaege(ziel);
-
   // Seltenheiten füllen
   const seltenheiten = [...new Set(karten.map((k) => k.seltenheit).filter(Boolean))];
   $('#aktGruppe', ziel).innerHTML = seltenheiten.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
@@ -701,18 +1007,32 @@ RENDER.spieler = async (ziel) => {
   wasFeld.addEventListener('change', passeAn);
   passeAn();
 
-  const zeigeSpieler = async () => {
-    const id = personWert($('#spSuche', ziel));
+  const zeigeSpieler = async (gesucht) => {
+    const id = gesucht || personWert($('#spSuche', ziel));
     if (!id) return;
     const box = $('#spDetail', ziel);
-    box.innerHTML = '<div class="skeleton"></div><div class="skeleton" style="width:60%"></div>';
+    box.innerHTML = '<div class="skeleton" style="margin-top:20px"></div><div class="skeleton" style="width:60%"></div>';
     try {
-      box.innerHTML = spielerKarte(await api(`/api/player/${encodeURIComponent(id)}`));
+      const p = await api(`/api/player/${encodeURIComponent(id)}`);
+      box.innerHTML = spielerKarte(p);
+      STATE.offenerSpieler = p.user_id;
+      ladeNamenNach($$('[data-person]', box).map((el) => el.dataset.person));
+      $('#spGeben', box).addEventListener('click', () => {
+        ergaenze(p.user_id);
+        $('#aktPanel', ziel).scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+      $('#spZu', box).addEventListener('click', () => {
+        STATE.offenerSpieler = null;
+        box.innerHTML = '';
+        $('#spSuche', ziel).value = '';
+        delete $('#spSuche', ziel).dataset.id;
+      });
     } catch (e) {
-      box.innerHTML = `<div class="notice bad">${esc(e.message)}</div>`;
+      STATE.offenerSpieler = null;
+      box.innerHTML = `<div class="notice bad" style="margin-top:20px">${esc(e.message)}</div>`;
     }
   };
-  $('#spGo', ziel).addEventListener('click', zeigeSpieler);
+  $('#spGo', ziel).addEventListener('click', () => zeigeSpieler());
   $('#spSuche', ziel).addEventListener('keydown', (e) => {
     // Nur absenden, wenn gerade KEIN Vorschlag ausgewaehlt wird - sonst
     // wuerde Enter beides zugleich tun.
@@ -772,8 +1092,9 @@ RENDER.spieler = async (ziel) => {
     }
     $('#aktListe', ziel).value = '';
     if (unbekannt) {
-      toast(`${unbekannt} ${unbekannt === 1 ? 'Zeile war' : 'Zeilen waren'} nicht eindeutig `
-            + 'und wurde nicht übernommen. Dort hilft die Discord-ID.', 'bad');
+      toast(`${unbekannt === 1 ? 'Eine Zeile war nicht eindeutig und wurde'
+        : `${unbekannt} Zeilen waren nicht eindeutig und wurden`} nicht übernommen. `
+        + 'Dort hilft die Discord-ID.', 'bad');
     }
   });
 
@@ -848,26 +1169,35 @@ RENDER.spieler = async (ziel) => {
 
       const text = ziele.length === 1
         ? erfolgstext(was, antwort, entfernen)
-        : `${esc(beschreibung)} ${entfernen ? 'abgezogen von' : 'gegeben an'} `
+        : `${beschreibung} ${entfernen ? 'abgezogen von' : 'gegeben an'} `
           + `${gelungen.length} von ${ziele.length} Personen.`;
       // Wurde nichts gebucht, gibt es auch nichts zurückzunehmen.
       toast(text, misslungen.length ? 'bad' : 'ok', zurueck.length ? {
         label: 'Rückgängig',
         run: async () => {
           await nimmZurueck(zurueck);
-          zeigeSpieler();
+          if (STATE.tab === 'spieler') zeichne('spieler', { leise: true });
         },
       } : null);
       if (misslungen.length) {
-        toast(`${misslungen.length} fehlgeschlagen: ${esc(misslungen[0].grund)}`, 'bad');
+        toast(`${misslungen.length} fehlgeschlagen: ${misslungen[0].grund}`, 'bad');
       }
       empfaenger.length = 0;
       zeichneEmpfaenger();
-      zeigeSpieler();
+      // Zeigen, bei wem es angekommen ist - auch in den Ranglisten darunter.
+      if (ziele.length === 1) STATE.offenerSpieler = ziele[0];
+      zeichne('spieler', { leise: true });
     } catch (e) { fehler(e); }
   };
-  $('#aktGeben', ziel).addEventListener('click', () => fuehreAus(false));
-  $('#aktNehmen', ziel).addEventListener('click', () => fuehreAus(true));
+  $('#aktGeben', ziel).addEventListener('click', (e) => gesperrt(e.currentTarget, () => fuehreAus(false)));
+  $('#aktNehmen', ziel).addEventListener('click', (e) => gesperrt(e.currentTarget, () => fuehreAus(true)));
+
+  // Wer neu lädt oder zurückkommt, sieht die Person wieder, bei der er war.
+  if (STATE.offenerSpieler) {
+    $('#spSuche', ziel).value = STATE.namen[STATE.offenerSpieler] || STATE.offenerSpieler;
+    $('#spSuche', ziel).dataset.id = STATE.offenerSpieler;
+    zeigeSpieler(STATE.offenerSpieler);
+  }
 };
 
 /* Was "Rückgängig" für eine Person zurückbuchen muss: genau das, was laut
@@ -932,25 +1262,106 @@ function bestenliste(titel, zeilen, leerText = 'Noch keine Daten.') {
   </div>`;
 }
 
+/* Ein aufklappbarer Abschnitt mit Anzahl. Leere Abschnitte fallen weg: Was es
+   zu einer Person nicht gibt, braucht auch keine Überschrift. */
+function abschnitt(titel, zeilen, zeichneZeile, { offen = false, anzahl = zeilen.length } = {}) {
+  if (!zeilen.length) return '';
+  return `<details class="info-row" ${offen ? 'open' : ''} data-merke="${esc(titel)}">
+    <summary><strong>${esc(titel)}</strong><span class="muted rechts">${num(anzahl)}</span></summary>
+    <div class="why"><div class="rollbar">${zeilen.map(zeichneZeile).join('')}</div></div>
+  </details>`;
+}
+
 function spielerKarte(p) {
   const tags = (p.profile || []).flatMap((x) => x.tags || []);
+  const urteile = (p.profile || []).filter((x) => x.ai_summary);
+  const kaempfe = p.siege + p.niederlagen;
+  const wann = (z) => `<span class="muted">${vorWieLange(z)}</span>`;
+  const zeit = (z) => `<span class="muted">${zeitpunkt(z)}</span>`;
+
   return `
+    <div class="panel-head" style="margin:22px 0 14px">
+      <h2 style="overflow-wrap:anywhere">${person(p.user_id, { fest: true })}</h2>
+      <div class="spacer"></div>
+      <button class="btn sm" id="spGeben">Geben oder nehmen</button>
+      <button class="btn sm ghost" id="spZu">Schließen</button>
+    </div>
     <div class="grid cols-4">
       ${stat('Karten', num(p.karten_gesamt), `${num(p.karten_verschieden)} verschiedene`)}
       ${stat('Infinitydust', num(p.infinitydust))}
       ${stat('Units', num(p.units))}
-      ${stat('Ereignisse', num((p.ereignisse || []).length), 'zuletzt aufgezeichnet')}
+      ${stat('Siegquote', kaempfe ? `${num(p.siegquote)} %` : '—',
+             kaempfe ? `${num(p.siege)} Siege, ${num(p.niederlagen)} Niederlagen` : 'noch kein Kampf')}
     </div>
-    ${tags.length ? `<div class="tags" style="margin-top:16px">
+    <p class="muted" style="margin:14px 0">
+      ${p.ereignisse_gesamt ? `${anzahl(p.ereignisse_gesamt, 'Ereignis', 'Ereignisse')} aufgezeichnet
+        · zuerst am ${zeitpunkt(p.zuerst_gesehen)} · zuletzt ${vorWieLange(p.zuletzt_gesehen)}`
+        : 'Von dieser Person ist noch kein Ereignis aufgezeichnet.'}
+      ${p.daily && p.daily.last_daily ? `<br>Tagesbelohnung zuletzt abgeholt ${vorWieLange(p.daily.last_daily)}
+        · ${anzahl(p.daily.mission_count || 0, 'Mission', 'Missionen')} im laufenden Zeitraum` : ''}
+      ${p.einladungen && p.einladungen.completed_invites
+        ? `<br>${num(p.einladungen.completed_invites)} Mitspieler geworben` : ''}
+    </p>
+    ${tags.length ? `<div class="tags" style="margin-bottom:14px">
       ${tags.map((t) => `<span class="tag accent" title="${esc(t.grund || '')}">${esc(t.label || t)}</span>`).join('')}
     </div>` : ''}
-    ${p.karten.length ? `<div class="table-wrap" style="margin-top:16px">
-      <table><thead><tr><th>Karte</th><th class="num">Anzahl</th></tr></thead><tbody>
-      ${p.karten.map((k) => `<tr><td>${esc(k.karten_name)}</td><td class="num">${num(k.anzahl)}</td></tr>`).join('')}
-      </tbody></table></div>` : `<div style="margin-top:16px">${leer('Diese Person besitzt noch keine Karten.')}</div>`}
-    ${(p.moderation || []).length ? `<h3 style="margin-top:20px">Moderationsverlauf</h3>
-      ${p.moderation.map((m) => `<div class="bar-row"><span class="name">${esc(m.kind)}</span>
-        <span class="val">${zeitpunkt(m.created_at)}</span></div>`).join('')}` : ''}`;
+    ${urteile.map((x) => `<div class="notice" style="margin-bottom:14px">
+      <strong>Einschätzung der KI</strong><br>${esc(x.ai_summary)}</div>`).join('')}
+    ${(p.team || []).length ? `<div class="tags" style="margin-bottom:14px">
+      <span class="muted">Team:</span> ${p.team.map((k) => `<span class="tag">${esc(k)}</span>`).join('')}</div>` : ''}
+
+    ${p.karten.length ? '' : `<div class="notice" style="margin-bottom:14px">Diese Person besitzt noch keine Karten.</div>`}
+    ${abschnitt('Karten', p.karten, (k) => zeile(esc(k.karten_name), `<span class="mono">${num(k.anzahl)}×</span>`),
+                { offen: true })}
+    ${abschnitt('Kämpfe', p.kaempfe, (k) => zeile(
+      `<span class="tag ${k.gewonnen ? 'ok' : 'bad'}">${k.gewonnen ? 'gewonnen' : 'verloren'}</span>
+       mit <strong>${esc(k.held)}</strong> gegen ${esc(k.gegner_held)}
+       ${k.gegner_id && k.gegner_id !== '0' ? `(${person(k.gegner_id)})` : ''}
+       <span class="muted">${esc([k.art, k.runden ? `${k.runden} Runden` : ''].filter(Boolean).join(' · '))}</span>`,
+      wann(k.created_at)), { anzahl: kaempfe })}
+    ${p.pro_tag.length || p.top_helden.length || p.top_befehle.length ? `
+      <details class="info-row" data-merke="Vorlieben">
+        <summary><strong>Aktivität und Vorlieben</strong></summary>
+        <div class="why">
+          ${p.pro_tag.length ? tagesSaeulen(p.pro_tag) : ''}
+          <div class="grid cols-2" style="margin-top:16px">
+            ${p.top_helden.length ? `<div><h4>Meistgespielte Helden</h4>${balkenZeilen(p.top_helden, 'name', 'count')}</div>` : ''}
+            ${p.top_befehle.length ? `<div><h4>Meistgenutzte Befehle</h4>${balkenZeilen(p.top_befehle, 'name', 'count')}</div>` : ''}
+          </div>
+        </div>
+      </details>` : ''}
+    ${abschnitt('Missionen', p.missionen, (m) => zeile(
+      `${statusTag(m.status)} ${esc(m.name || `Mission ${m.id}`)}`, wann(m.created_at)))}
+    ${abschnitt('Verbesserte Karten', p.buffs || [], (b) => zeile(
+      `<strong>${esc(b.card_name)}</strong> ${b.buff_type === 'health' ? 'Lebenspunkte'
+        : `Schaden${b.attack_number ? ` von Angriff ${esc(b.attack_number)}` : ''}`} +${num(b.buff_amount)}`))}
+    ${abschnitt('Angebote im Handelsposten', p.handel, (h) => zeile(
+      `<strong>${esc(h.card_name)}</strong> für ${num(h.preis)} <span class="muted mono">${esc(h.code)}</span>`,
+      wann(h.timestamp)))}
+    ${abschnitt('Einladungen', p.einladungsverlauf, (e) => zeile(
+      `${statusTag(e.status)} ${e.inviter_id === p.user_id ? `hat ${person(e.invitee_id)} eingeladen`
+        : `wurde von ${person(e.inviter_id)} eingeladen`}`, wann(e.created_at)))}
+    ${abschnitt('Infinitydust von Hand gebucht', p.dust_protokoll || [], (b) => zeile(dustText(b), zeit(b.created_at)))}
+    ${abschnitt('Rollen', p.rollen_verlauf || [], (v) => zeile(
+      `${v.action === 'add' ? 'bekam' : 'verlor'} ${rollenName(v.role_id)}
+       ${v.actor ? `<span class="muted">durch ${esc(v.actor)}</span>` : ''}`, zeit(v.created_at)))}
+    ${abschnitt('Moderation', p.moderation || [], (m) => zeile(esc(m.kind), zeit(m.created_at)))}
+    ${abschnitt('Letzte Ereignisse', p.ereignisse || [], (e) => zeile(
+      `${esc(ereignisText(e.event_type))}
+       ${e.command_name ? `<span class="mono">/${esc(e.command_name)}</span>` : ''}
+       <span class="muted">${esc([e.hero_name, e.attack_name].filter(Boolean).join(' · '))}</span>
+       ${e.actor_user_id && e.actor_user_id !== p.user_id && e.actor_user_id !== '0'
+         ? `durch ${person(e.actor_user_id)}` : ''}`, wann(e.created_at)), { anzahl: p.ereignisse_gesamt })}`;
+}
+
+/* „hat 500 gegeben" oder „hat 500 abgezogen". Wurde weniger gebucht als
+   verlangt, steht beides da - dann reichte das Guthaben nicht. */
+function dustText(b, wem = '') {
+  const weg = /^(remove|take|sub)/.test(b.action || '');
+  const wenn = b.applied_amount !== b.requested_amount
+    ? ` <span class="muted">(verlangt waren ${num(b.requested_amount)})</span>` : '';
+  return `${b.actor_id && b.actor_id !== '0' ? person(b.actor_id) : 'Die Website'} hat ${wem}
+    <strong>${num(b.applied_amount)} Infinitydust</strong> ${weg ? 'abgezogen' : 'gegeben'}${wenn}`;
 }
 
 /* ------------------------------------------------------------------ Karten */
@@ -962,7 +1373,6 @@ async function ladeKarten() {
   return _kartenCache;
 }
 
-/* ------------------------------------------------------------------ Karten */
 /* Zwei Ansichten: die Liste wie bisher, und Kacheln zum Stoebern. Ein Klick
    auf eine Kachel oeffnet die Karte gross - dort wird auch bearbeitet. */
 
@@ -987,12 +1397,12 @@ function knopfFarbe(wert) {
 function bereichsSchalter() {
   const b = STATE.kartenBereich;
   return `
-    <div class="bereich-schalter">
-      <button class="bereich helden ${b === 'helden' ? 'aktiv' : ''}" data-bereich="helden">
+    <div class="bereich-schalter" role="group" aria-label="Helden oder Schurken">
+      <button class="bereich helden ${b === 'helden' ? 'aktiv' : ''}" data-bereich="helden" aria-pressed="${b === 'helden'}">
         <span class="bereich-icon">🦸</span>
         <span><strong>Helden</strong><small>Karten der Spieler</small></span>
       </button>
-      <button class="bereich schurken ${b === 'schurken' ? 'aktiv' : ''}" data-bereich="schurken">
+      <button class="bereich schurken ${b === 'schurken' ? 'aktiv' : ''}" data-bereich="schurken" aria-pressed="${b === 'schurken'}">
         <span class="bereich-icon">🦹</span>
         <span><strong>Schurken</strong><small>Missionen und Bosse</small></span>
       </button>
@@ -1036,19 +1446,19 @@ RENDER.karten = async (ziel, optionen = {}) => {
         <p class="muted">${num(karten.length)} Karten aus dem Spiel. Diese Liste kommt direkt aus
           dem Bot — was hier nicht steht, lässt sich auch nicht vergeben.
           ${Object.keys(geaendert).length
-            ? `<br><strong>${Object.keys(geaendert).length}</strong> Karten sind über diese Seite geändert.`
+            ? `<br><strong>${Object.keys(geaendert).length}</strong> ${Object.keys(geaendert).length === 1
+              ? 'Karte ist' : 'Karten sind'} über diese Seite geändert.`
             : ''}</p>
         <div class="spacer"></div>
-        <div class="ansicht-schalter">
-          <button class="btn sm ${ansicht === 'liste' ? 'primary' : 'ghost'}" data-ansicht="liste">☰ Liste</button>
-          <button class="btn sm ${ansicht === 'kacheln' ? 'primary' : 'ghost'}" data-ansicht="kacheln">▦ Kacheln</button>
-        </div>
+        ${umschalter('ansicht', ansicht, [['liste', '☰ Liste'], ['kacheln', '▦ Kacheln']])}
       </div>
       <div class="form-row">
-        <label class="field"><span>Suchen</span>${auswahlFeld('kSuche', 'Name oder Beschreibung', 'karte')}</label>
+        <label class="field"><span>Suchen</span>${auswahlFeld('kSuche', 'Name oder Beschreibung', 'karte',
+          { filter: true, wert: STATE.kartenFilter.suche })}</label>
         <label class="field"><span>Seltenheit</span>
           <select id="kSeltenheit"><option value="">alle</option>
-            ${seltenheiten.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join('')}
+            ${seltenheiten.map((s) => `<option value="${esc(s)}" ${s === STATE.kartenFilter.seltenheit
+              ? 'selected' : ''}>${esc(s)}</option>`).join('')}
           </select></label>
       </div>
       <p class="muted" id="kAnzahl" style="margin-top:12px"></p>
@@ -1065,6 +1475,7 @@ RENDER.karten = async (ziel, optionen = {}) => {
   const zeichneListe = () => {
     const suche = $('#kSuche', ziel).value.trim().toLowerCase();
     const seltenheit = $('#kSeltenheit', ziel).value;
+    STATE.kartenFilter = { suche: $('#kSuche', ziel).value, seltenheit };
     const treffer = karten.filter((k) => {
       if (seltenheit && k.seltenheit !== seltenheit) return false;
       if (!suche) return true;
@@ -1090,27 +1501,38 @@ RENDER.karten = async (ziel, optionen = {}) => {
             </div>
           </button>`).join('')}</div>`
       : treffer.map((k) => `
-          <div class="bar-row karten-zeile" data-oeffne="${esc(k.name)}" role="button" tabindex="0">
-            <span class="name"><strong>${esc(k.name)}</strong>
+          <button class="karten-zeile" data-oeffne="${esc(k.name)}">
+            <span class="zeile-text"><strong>${esc(k.name)}</strong>
               <span class="muted"> · ${esc(k.seltenheit || '?')} · ${num(k.hp)} HP
               · ${k.angriffe.length} Angriffe</span>
               ${geaendert[k.name] ? '<span class="tag accent">geändert</span>' : ''}
               ${designKennzeichen(k)}</span>
-            <span class="val">›</span>
-          </div>`).join('');
+            <span class="muted" aria-hidden="true">›</span>
+          </button>`).join('');
 
-    $$('[data-oeffne]', ziel).forEach((el) => {
-      const oeffne = () => { STATE.offeneKarte = el.dataset.oeffne; zeichne('karten'); };
-      el.addEventListener('click', oeffne);
-      el.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); oeffne(); }
-      });
-    });
+    $$('[data-oeffne]', ziel).forEach((el) => el.addEventListener('click', () => {
+      STATE.offeneKarte = el.dataset.oeffne;
+      zeigeEinzeln();
+    }));
   };
   $('#kSuche', ziel).addEventListener('input', zeichneListe);
   $('#kSeltenheit', ziel).addEventListener('change', zeichneListe);
   zeichneListe();
 };
+
+/* Eine Karte aufschlagen und wieder zuklappen. Beim Zurückgehen steht die
+   Liste dort, wo man sie verlassen hat - nicht wieder ganz oben. */
+async function zeigeEinzeln() {
+  STATE.kartenHoehe = window.scrollY;
+  await zeichne('karten');
+  window.scrollTo(0, 0);
+}
+async function zeigeListe() {
+  STATE.offeneKarte = null;
+  STATE.offenerSchurke = null;
+  await zeichne('karten');
+  window.scrollTo(0, STATE.kartenHoehe);
+}
 
 /* ---------------------------------------------------------------- Schurken */
 /* Die Gegner aus den Missionen. Jede Operation hat 3 kleine Gegner und einen
@@ -1144,6 +1566,7 @@ async function zeichneSchurken(ziel, optionen = {}) {
     STATE.offenerSchurke = null;
   }
 
+  const f = STATE.schurkenFilter;
   ziel.innerHTML = `
     ${bereichsSchalter()}
     <div class="panel">
@@ -1155,16 +1578,16 @@ async function zeichneSchurken(ziel, optionen = {}) {
       <div class="form-row">
         <label class="field"><span>Operation</span>
           <select id="sOperation"><option value="">alle</option>
-            ${d.operationen.map((o) => `<option value="${esc(o.schluessel)}">${esc(o.name)}
+            ${d.operationen.map((o) => `<option value="${esc(o.schluessel)}" ${o.schluessel === f.op ? 'selected' : ''}>${esc(o.name)}
               — Boss: ${esc(o.boss || '?')}</option>`).join('')}
           </select></label>
         <label class="field"><span>Art</span>
           <select id="sRolle"><option value="">alle</option>
-            <option value="boss">nur Bosse</option>
-            <option value="klein">nur kleine Gegner</option>
+            <option value="boss" ${f.rolle === 'boss' ? 'selected' : ''}>nur Bosse</option>
+            <option value="klein" ${f.rolle === 'klein' ? 'selected' : ''}>nur kleine Gegner</option>
           </select></label>
         <label class="field"><span>Suchen</span>
-          <input id="sSuche" placeholder="Name"></label>
+          <input id="sSuche" placeholder="Name" value="${esc(f.suche)}"></label>
       </div>
       <p class="muted" id="sAnzahl" style="margin-top:12px"></p>
       <div id="sListe" style="margin-top:8px"></div>
@@ -1176,6 +1599,7 @@ async function zeichneSchurken(ziel, optionen = {}) {
     const op = $('#sOperation', ziel).value;
     const rolle = $('#sRolle', ziel).value;
     const suche = $('#sSuche', ziel).value.trim().toLowerCase();
+    STATE.schurkenFilter = { op, rolle, suche: $('#sSuche', ziel).value };
     const treffer = gegner.filter((g) => {
       if (op && g.operation !== op) return false;
       if (rolle && g.rolle !== rolle) return false;
@@ -1199,7 +1623,7 @@ async function zeichneSchurken(ziel, optionen = {}) {
 
     $$('[data-schurke]', ziel).forEach((el) => el.addEventListener('click', () => {
       STATE.offenerSchurke = el.dataset.schurke;
-      zeichne('karten');
+      zeigeEinzeln();
     }));
   };
   $('#sOperation', ziel).addEventListener('change', zeichneListe);
@@ -1255,7 +1679,7 @@ async function zeichneEinzelschurke(ziel, g) {
         <details class="info-row" ${i === 0 ? 'open' : ''}>
           <summary><strong>${esc(a.name)}</strong>
             ${a.standard ? '<span class="tag accent">Standard</span>' : ''}
-            ${a.schaden ? `<span class="tag">${esc(schadenAlsText(a.schaden))}</span>` : ''}</summary>
+            ${schadenTag(a.schaden)}</summary>
           <div class="why">
             ${a.info ? `<p>${esc(a.info)}</p>` : ''}
             <div class="mono" style="margin-top:8px">
@@ -1273,16 +1697,13 @@ async function zeichneEinzelschurke(ziel, g) {
 
   bindeBereichsSchalter(ziel);
   bindeBeurteilen(ziel);
-  $('#sZurueck', ziel).addEventListener('click', () => {
-    STATE.offenerSchurke = null;
-    zeichne('karten');
-  });
+  $('#sZurueck', ziel).addEventListener('click', zeigeListe);
   $('#sTestlauf', ziel).addEventListener('click', () => frageTestlauf(g));
 
   api('/api/jobs?limit=50').then((d) => {
     const offen = (d.laufend || []).find(
       (j) => j.kind === 'cards.testlauf' && (j.payload || {}).karte === g.name);
-    if (offen) beobachteAuftrag(offen.id, $('#tlStatus', ziel));
+    if (offen) beobachteAuftrag(offen.id, $('#tlStatus', ziel), () => ladeTestlauf(g.name));
   }).catch(() => {});
 }
 
@@ -1308,7 +1729,7 @@ async function zeichneEinzelkarte(ziel, k, aenderung, seltenheiten) {
           <h2>${esc(k.name)}</h2>
           <p class="muted">${esc(k.seltenheit || '?')} · ${num(k.hp)} Lebenspunkte
             · ${k.angriffe.length} Angriffe
-            ${k.varianten.length ? ` · ${k.varianten.length} Varianten` : ''}
+            ${k.varianten.length ? ` · ${anzahl(k.varianten.length, 'Variante', 'Varianten')}` : ''}
             ${designKennzeichen(k)}</p>
           ${k.beschreibung ? `<p>${esc(k.beschreibung)}</p>` : ''}
           ${aenderung ? `<p class="hint">Geändert am ${zeitpunkt(aenderung.geaendert_am)}${
@@ -1366,10 +1787,10 @@ async function zeichneEinzelkarte(ziel, k, aenderung, seltenheiten) {
         <p class="muted">Die Anzahl lässt sich nicht ändern — nur die vorhandenen bearbeiten.
           Genau einer muss der Standardangriff sein: der Knopf oben links im Kampf.</p></div>
       ${k.angriffe.map((a, i) => `
-        <details class="info-row" ${i === 0 ? 'open' : ''} data-angriff="${i}">
+        <details class="info-row" ${i === 0 ? 'open' : ''} data-merke="a${i}" data-angriff="${i}">
           <summary><strong>${esc(a.name)}</strong>
             ${a.standard ? '<span class="tag accent">Standard</span>' : ''}
-            ${a.schaden ? `<span class="tag">${esc(a.schaden)}</span>` : ''}</summary>
+            ${schadenTag(a.schaden)}</summary>
           <div class="why">
             <div class="form-row">
               <label class="field"><span>Name</span>
@@ -1405,18 +1826,14 @@ async function zeichneEinzelkarte(ziel, k, aenderung, seltenheiten) {
       </div>
     </div>`;
 
-  $('#kZurueck', ziel).addEventListener('click', () => {
-    STATE.offeneKarte = null;
-    zeichne('karten');
-  });
+  $('#kZurueck', ziel).addEventListener('click', zeigeListe);
 
   $('#kVorschau', ziel).addEventListener('click', () => zeigeVorschau(k));
 
   // Kleine Vorschau neben den Design-Feldern: zeigt sofort, ob der Link ein
-  // Bild ist. Laedt es nicht, verschwindet die Vorschau wieder.
+  // Bild ist. Laedt es nicht, blendet bindeGlobales() sie wieder aus.
   $$('[data-design-vorschau]', ziel).forEach((feld) => {
     const bild = $(`[data-design-bild="${feld.dataset.designVorschau}"]`, ziel);
-    bild.addEventListener('error', () => { bild.hidden = true; });
     feld.addEventListener('input', () => {
       const wert = feld.value.trim();
       bild.hidden = !/^https?:\/\//i.test(wert);
@@ -1432,7 +1849,7 @@ async function zeichneEinzelkarte(ziel, k, aenderung, seltenheiten) {
   api('/api/jobs?limit=50').then((d) => {
     const offen = (d.laufend || []).find(
       (j) => j.kind === 'cards.testlauf' && (j.payload || {}).karte === k.name);
-    if (offen) beobachteAuftrag(offen.id, $('#tlStatus', ziel));
+    if (offen) beobachteAuftrag(offen.id, $('#tlStatus', ziel), () => ladeTestlauf(k.name));
   }).catch(() => {});
 
   $('#kSpeichern', ziel).addEventListener('click', async () => {
@@ -1455,7 +1872,7 @@ async function zeichneEinzelkarte(ziel, k, aenderung, seltenheiten) {
       await api('/api/karten/aendern', { json: { name: k.name, aenderungen } });
       toast(`„${k.name}“ gespeichert. Der Bot übernimmt es gleich.`, 'ok');
       _kartenCache = null;
-      zeichne('karten');
+      zeichne('karten', { leise: true });
     } catch (e) { fehler(e); }
   });
 
@@ -1489,14 +1906,21 @@ function designBilder(k) {
 
 /* Kleines Kennzeichen "2 Designs" / "3 Designs" - ohne Designs nichts. */
 function designKennzeichen(k) {
-  const anzahl = designBilder(k).length;
-  return anzahl > 1 ? `<span class="tag">${anzahl} Designs</span>` : '';
+  const zahl = designBilder(k).length;
+  return zahl > 1 ? `<span class="tag">${zahl} Designs</span>` : '';
 }
 
 /* [11, 15] wird zu "11-15", 12 bleibt "12". Umkehrung von schadenAusText. */
 function schadenAlsText(wert) {
   if (Array.isArray(wert)) return `${wert[0]}-${wert[1]}`;
   return wert === null || wert === undefined ? '' : String(wert);
+}
+
+/* Der kleine Hinweis neben dem Namen. „0-0 Schaden“ sagt niemandem etwas. */
+function schadenTag(wert) {
+  const [von, bis] = Array.isArray(wert) ? wert : [wert, wert];
+  if (!Number(bis) && !Number(von)) return '';
+  return `<span class="tag">${esc(von === bis ? von : `${von}–${bis}`)} Schaden</span>`;
 }
 
 /* "11-15" wird zu [11, 15], "12" bleibt 12. Die Kartendatei nutzt beides. */
@@ -1545,7 +1969,10 @@ function zeigeVorschau(k) {
   const koerper = $('#modalBody');
   $$('[data-dv-design]', koerper).forEach((knopf) => knopf.addEventListener('click', () => {
     const bild = $('.dv-bild', koerper);
-    if (bild) bild.src = bilder[Number(knopf.dataset.dvDesign)];
+    if (bild) {
+      bild.hidden = false;
+      bild.src = bilder[Number(knopf.dataset.dvDesign)];
+    }
     $$('[data-dv-design]', koerper).forEach((b) => {
       b.classList.toggle('primary', b === knopf);
       b.classList.toggle('ghost', b !== knopf);
@@ -1619,7 +2046,7 @@ async function frageTestlauf(k) {
           try {
             const auftrag = await api('/api/karten/testlauf', { json: koerper });
             toast('Testlauf gestartet.', 'ok');
-            beobachteAuftrag(auftrag.id, $('#tlStatus'));
+            beobachteAuftrag(auftrag.id, $('#tlStatus'), () => ladeTestlauf(k.name));
           } catch (e) { fehler(e); }
         },
       },
@@ -1655,14 +2082,18 @@ function durchgaengeVon(lauf) {
   return e.durchgaenge || (e.paarungen ? [e] : []);
 }
 
-/* Nur das Ergebnisfeld neu laden, nicht die ganze Karte: Daneben stehen
-   vielleicht Eingaben, die noch nicht gespeichert sind. */
-async function ladeTestlaufErgebnis(karte = null) {
-  const feld = $('#tlErgebnis');
-  if (!feld || (karte && feld.dataset.karte !== karte)) return;
-  const d = await api(`/api/karten/${encodeURIComponent(feld.dataset.karte)}/testlaeufe`);
-  feld.innerHTML = testlaufErgebnis(letzterBrauchbarerLauf(d.laeufe));
-  bindeBeurteilen(feld);
+/* Das Ergebnis eines Testlaufs nachladen. Nur diesen Kasten: Wer waehrend des
+   Laufs an der Karte geschrieben hat, verloere sonst alles Ungespeicherte. */
+async function ladeTestlauf(name) {
+  const kasten = $('#tlErgebnis');
+  if (!kasten || kasten.dataset.karte !== name) return;    // inzwischen ist eine andere offen
+  try {
+    const d = await api(`/api/karten/${encodeURIComponent(name)}/testlaeufe`);
+    if (!kasten.isConnected) return;
+    kasten.innerHTML = testlaufErgebnis(letzterBrauchbarerLauf(d.laeufe));
+    $('#tlStatus').innerHTML = '';
+    bindeBeurteilen(kasten);
+  } catch (e) { fehler(e); }
 }
 
 /* Den Knopf „Von der KI beurteilen lassen" scharf machen.
@@ -1670,6 +2101,7 @@ async function ladeTestlaufErgebnis(karte = null) {
 function bindeBeurteilen(ziel) {
   const knopf = $('[data-beurteilen]', ziel);
   if (!knopf) return;
+  const karte = $('#tlErgebnis').dataset.karte;
   knopf.addEventListener('click', async () => {
     const alt = knopf.textContent;
     knopf.disabled = true;
@@ -1678,7 +2110,7 @@ function bindeBeurteilen(ziel) {
       await api(`/api/karten/testlaeufe/${knopf.dataset.beurteilen}/beurteilen`,
                 { method: 'POST' });
       toast('Die Beurteilung ist da.', 'ok');
-      await ladeTestlaufErgebnis();
+      await ladeTestlauf(karte);
     } catch (e) {
       fehler(e);
       knopf.disabled = false;
@@ -1754,7 +2186,12 @@ async function frageKiKampf(k) {
           try {
             const auftrag = await api('/api/karten/kikampf', { json: koerper });
             toast('Kontrollkampf gestartet.', 'ok');
-            beobachteAuftrag(auftrag.id, $('#tlStatus'));
+            beobachteAuftrag(auftrag.id, $('#tlStatus'), (job) => {
+              // Der Kontrollkampf hinterlaesst kein gespeichertes Ergebnis wie
+              // der Testlauf - sein Protokoll steckt im Auftrag selbst.
+              const kasten = $('#kkErgebnis');
+              if (kasten && job.result) kasten.innerHTML = kiKampfErgebnis(job.result);
+            });
           } catch (err) { fehler(err); }
         },
       },
@@ -1769,7 +2206,7 @@ function kiKampfErgebnis(e) {
     <div class="panel" style="margin-bottom:14px">
       <div class="panel-head"><h3>🤖 Kontrollkampf</h3>
         <p class="muted">${esc(e.karte)} gegen ${esc(e.gegner)} — ${ausgang}
-          nach ${num(e.runden)} Zügen.</p>
+          nach ${num(e.runden)} ${e.runden === 1 ? 'Zug' : 'Zügen'}.</p>
       </div>
       <div class="notice ${e.ausgewichen ? 'warn' : 'ok'}" style="margin-bottom:14px">
         ${esc(e.einordnung)}
@@ -1783,13 +2220,13 @@ function kiKampfErgebnis(e) {
       <div class="bar-row"><span class="name">Gerechnet in</span>
         <span class="val">${num(Math.round(e.dauer_s))} Sekunden</span></div>
 
-      <h4 style="margin:18px 0 10px">Protokoll</h4>
+      <h4>Protokoll</h4>
       ${(e.protokoll || []).map((z) => `
         <details class="info-row">
           <summary><strong>Zug ${z.runde}</strong>
             <span>${esc(z.gewaehlt_name)}</span>
             ${z.ausgewichen ? '<span class="tag">ausgewichen</span>' : ''}
-            <span class="muted" style="margin-left:auto">${z.sekunden} s</span></summary>
+            <span class="muted rechts">${z.sekunden} s</span></summary>
           <div class="why">
             <p>${esc(z.lage.eigene_karte)} ${z.lage.eigene_hp}/${z.lage.eigene_max_hp}
                gegen ${esc(z.lage.gegner_karte)} ${z.lage.gegner_hp}/${z.lage.gegner_max_hp}</p>
@@ -1869,7 +2306,7 @@ function testlaufDurchgang(d, karte, mitUeberschrift) {
 
     ${paarungen.length ? `<details class="info-row" ${mitUeberschrift ? '' : 'open'} style="margin-top:14px">
       <summary><strong>Alle ${num(paarungen.length)} Paarungen</strong>
-        <span class="muted" style="margin-left:auto">schwerste Gegner zuerst</span></summary>
+        <span class="muted rechts">schwerste Gegner zuerst</span></summary>
       <div class="why">
         ${paarungen.map((p) => `
           <div class="tl-paar">
@@ -1887,8 +2324,8 @@ function testlaufDurchgang(d, karte, mitUeberschrift) {
 
 const TL_SPIELWEISEN = { optimal: 'Bestmöglich gespielt', average: 'Wie Menschen, mit Fehlern' };
 
-RENDER.statistik = async (ziel, options = {}) => {
-  const zeitraum = options.zeitraum || '30d';
+RENDER.statistik = async (ziel) => {
+  const zeitraum = STATE.zeitraum;
   const d = await api(`/api/statistics?range=${zeitraum}`);
   const bereiche = { today: 'Heute', '7d': '7 Tage', '30d': '30 Tage', '90d': '90 Tage', all: 'Gesamt' };
 
@@ -1899,15 +2336,13 @@ RENDER.statistik = async (ziel, options = {}) => {
     <div class="panel">
       <div class="panel-head"><h2>Zeitraum</h2>
         <div class="spacer"></div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          ${Object.entries(bereiche).map(([k, l]) =>
-            `<button class="btn sm ${k === zeitraum ? 'primary' : 'ghost'}" data-zeit="${k}">${l}</button>`).join('')}
-        </div>
+        ${umschalter('zeit', zeitraum, Object.entries(bereiche))}
       </div>
 
       <div class="grid cols-4" style="margin-top:4px">
         ${stat('Kämpfe', num(d.kaempfe_gesamt), `${num(d.angriffe_gesamt)} Angriffe`)}
-        ${stat('Ereignisse', num(d.ereignisse_gesamt), 'im gewählten Zeitraum')}
+        ${stat('Aktive Spieler', num(d.aktive_spieler), `${num(d.ereignisse_gesamt)} Ereignisse,
+          ${num(d.daily_24h)} Tagesbelohnungen in 24 Std.`)}
         ${stat('Läuft gerade', num(laufend),
                laufend ? (d.laufende_sitzungen || []).map((z) => `${z.anzahl}× ${z.name}`).join(', ')
                        : 'kein offener Kampf')}
@@ -1920,7 +2355,7 @@ RENDER.statistik = async (ziel, options = {}) => {
     <div class="panel">
       <div class="panel-head"><h3>Verlauf</h3>
         <p class="muted">Ereignisse je Tag — daran sieht man, ob etwas läuft.</p></div>
-      ${(d.pro_tag || []).some((t) => t.anzahl) ? balken(d.pro_tag, 'tag', 'anzahl')
+      ${(d.pro_tag || []).some((t) => t.anzahl) ? tagesSaeulen(d.pro_tag)
         : leer('Für diesen Zeitraum gibt es noch nichts.')}
     </div>
 
@@ -1940,65 +2375,89 @@ RENDER.statistik = async (ziel, options = {}) => {
 
     <div class="panel">
       <div class="panel-head"><h3>Aktivität nach Uhrzeit</h3></div>
-      ${d.pro_stunde.some((s) => s.anzahl) ? balken(d.pro_stunde, 'stunde', 'anzahl')
+      ${d.pro_stunde.some((s) => s.anzahl)
+        ? saeulen(d.pro_stunde.map((s) => ({ text: String(Number(s.stunde.slice(0, 2))), titel: `${s.stunde} Uhr`, wert: s.anzahl })))
         : leer('Noch keine Aktivität aufgezeichnet.')}
     </div>
 
-    <details class="info-row" style="margin-top:4px">
+    <div class="grid cols-2">
+      ${bestenliste('Aktivste Spieler', d.aktivste, 'In diesem Zeitraum war niemand aktiv.')}
+      <div class="panel">
+        <div class="panel-head"><h3>Anfragen und Rückmeldungen</h3>
+          <p class="muted">Was aus Herausforderungen, Missionen und Einladungen geworden ist.</p></div>
+        ${[['Kampfanfragen', d.anfragen.kaempfe], ['Missionen', d.anfragen.missionen],
+           ['Einladungen', d.anfragen.einladungen]].map(([name, zeilen]) => zeile(
+             `<strong>${name}</strong><div class="tags" style="margin-top:6px">${zeilen.length
+               ? zeilen.map((z) => `<span class="tag">${esc(statusText(z.status))}: ${num(z.anzahl)}</span>`).join('')
+               : '<span class="muted">keine</span>'}</div>`)).join('')}
+        ${zeile(`<strong>Nach dem Kampf</strong><div class="tags" style="margin-top:6px">
+          <span class="tag ${d.rueckmeldungen.fehler ? 'bad' : ''}">Fehler gemeldet: ${num(d.rueckmeldungen.fehler)}</span>
+          <span class="tag">alles in Ordnung: ${num(d.rueckmeldungen.kein_fehler)}</span></div>`)}
+      </div>
+    </div>
+
+    <details class="info-row" data-merke="mehr">
       <summary><strong>Mehr Zahlen</strong>
-        <span class="muted" style="margin-left:auto">Befehle, Angriffe, Karten, Werbung</span></summary>
+        <span class="muted rechts">Befehle, Angriffe, Karten, Teams, Werbung</span></summary>
       <div class="why">
         <div class="grid cols-2" style="margin-top:8px">
           ${liste('Meistgenutzte Befehle', d.top_befehle, 'name', 'count', 'Noch keine Befehle aufgezeichnet.')}
           ${liste('Häufigste Züge', d.top_zuege, 'name', 'count')}
           ${liste('Meistbesessene Karten', d.top_karten, 'karten_name', 'anzahl')}
           ${bestenliste('Wer wirbt am meisten', (d.top_einlader || []).map((e) => ({
-            user_id: e.user_id, wert: e.invited_count })),
+            user_id: e.user_id, wert: e.anzahl })),
             'Noch hat niemand jemanden geworben.')}
           ${(d.kampfarten || []).length ? liste('Kampfarten', d.kampfarten, 'name', 'anzahl') : ''}
-          ${liste('Arten von Ereignissen', d.ereignistypen, 'name', 'count')}
+          ${liste('Größe der Teams', d.teamgroessen, 'name', 'anzahl', 'Noch hat niemand ein Team aufgestellt.')}
+          ${liste('Arten von Ereignissen', d.ereignistypen.map((e) => ({ ...e, name: ereignisText(e.name) })), 'name', 'count')}
         </div>
       </div>
-    </details>
-
-    ${d.dashboard_url ? `
-      <div class="panel">
-        <div class="panel-head"><h3>Noch genauer nachsehen</h3>
-          <p class="muted">Das ausführliche Dashboard hat alles im Detail: Kampfverlauf,
-            Einladungen, Prüfprotokolle, laufende Sitzungen.</p>
-          <div class="spacer"></div>
-          <a class="btn primary" href="${esc(d.dashboard_url)}" target="_blank" rel="noopener">
-            Ausführliche Statistik öffnen ↗</a>
-        </div>
-      </div>` : ''}`;
+    </details>`;
 
   $$('[data-zeit]', ziel).forEach((b) =>
-    b.addEventListener('click', () => zeichne('statistik', { zeitraum: b.dataset.zeit })));
+    b.addEventListener('click', () => { STATE.zeitraum = b.dataset.zeit; zeichne('statistik', { leise: true }); }));
 };
 
 function liste(titel, zeilen, schluessel, wertSchluessel, leerText = 'Noch keine Daten.') {
-  const max = Math.max(1, ...zeilen.map((z) => Number(z[wertSchluessel]) || 0));
   return `<div class="panel"><div class="panel-head"><h3>${esc(titel)}</h3></div>
-    ${zeilen.length ? zeilen.slice(0, 12).map((z) => `
-      <div class="bar-row">
-        <span class="name">${esc(z[schluessel])}</span>
-        <span class="val">${num(z[wertSchluessel])}</span>
-        <span class="track"><span class="fill" style="width:${(Number(z[wertSchluessel]) || 0) / max * 100}%"></span></span>
-      </div>`).join('') : leer(leerText)}
+    ${zeilen.length ? balkenZeilen(zeilen, schluessel, wertSchluessel) : leer(leerText)}
   </div>`;
 }
 
-function balken(zeilen, schluessel, wertSchluessel) {
-  const max = Math.max(1, ...zeilen.map((z) => z[wertSchluessel]));
-  return `<div style="display:flex;align-items:flex-end;gap:3px;height:150px;overflow-x:auto">
-    ${zeilen.map((z) => `
-      <div style="flex:1;min-width:16px;display:flex;flex-direction:column;align-items:center;gap:5px"
-           title="${esc(z[schluessel])}: ${num(z[wertSchluessel])}">
-        <div style="width:100%;height:${(z[wertSchluessel] / max) * 115}px;border-radius:4px 4px 0 0;
-             background:linear-gradient(180deg,var(--accent),var(--accent-2))"></div>
-        <span class="muted" style="font-size:.66rem">${esc(String(z[schluessel]).slice(0, 2))}</span>
-      </div>`).join('')}
+function balkenZeilen(zeilen, schluessel, wertSchluessel) {
+  const max = Math.max(1, ...zeilen.map((z) => Number(z[wertSchluessel]) || 0));
+  return zeilen.slice(0, 12).map((z) => `
+    <div class="bar-row">
+      <span class="name">${esc(z[schluessel])}</span>
+      <span class="val">${num(z[wertSchluessel])}</span>
+      <span class="track"><span class="fill" style="width:${(Number(z[wertSchluessel]) || 0) / max * 100}%"></span></span>
+    </div>`).join('');
+}
+
+/* Säulen nebeneinander. Beschriftet wird nur jede so-und-so-vielte, damit die
+   Schrift auch auf dem Handy nicht ineinanderläuft. */
+function saeulen(zeilen) {
+  const max = Math.max(1, ...zeilen.map((z) => z.wert));
+  const schritt = Math.ceil(zeilen.length / 8);
+  return `<div class="saeulen ${zeilen.length > 60 ? 'dicht' : ''}">
+    ${zeilen.map((z, i) => `<div class="saeule" title="${esc(z.titel)}: ${num(z.wert)}">
+      <i style="height:${z.wert / max * 100}%"></i>${i % schritt ? '' : `<span>${esc(z.text)}</span>`}</div>`).join('')}
   </div>`;
+}
+
+/* Verlauf je Tag. Tage ohne Ereignis kommen vom Server gar nicht mit - ohne
+   sie stünden der 3. und der 17. direkt nebeneinander, als wäre nichts
+   dazwischen gewesen. */
+function tagesSaeulen(tage) {
+  const anzahl = new Map(tage.map((t) => [t.tag, t.anzahl]));
+  const zeilen = [];
+  const ende = new Date(`${tage[tage.length - 1].tag}T12:00:00Z`);
+  for (const t = new Date(`${tage[0].tag}T12:00:00Z`); t <= ende; t.setUTCDate(t.getUTCDate() + 1)) {
+    const tag = t.toISOString().slice(0, 10);
+    const [jahr, monat, nummer] = tag.split('-').map(Number);
+    zeilen.push({ text: `${nummer}.${monat}.`, titel: `${nummer}.${monat}.${jahr}`, wert: anzahl.get(tag) || 0 });
+  }
+  return saeulen(zeilen);
 }
 
 /* -------------------------------------------------------- Rollen (Bereich) */
@@ -2038,24 +2497,26 @@ RENDER.rollen = async (ziel) => {
           <h3>1. Wer</h3>
           <label class="field" style="margin:10px 0">
             <span>Mitglieder suchen</span>
-            ${auswahlFeld('mSuche', 'Name oder ID', 'mitglied')}
+            ${auswahlFeld('mSuche', 'Name oder ID', 'mitglied', { filter: true })}
           </label>
           <div class="pick-list" id="mListe"></div>
-          <p class="muted" style="margin-top:8px;font-size:.82rem">
-            Oder alle Mitglieder einer bestehenden Rolle:
-          </p>
-          <select id="vonRolle" style="width:100%;margin-top:6px" class="field">
-            <option value="">— keine Übernahme —</option>
-            ${rollen.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('')}
-          </select>
+          <p class="hint" id="mGewaehlt" style="margin-top:8px"></p>
+          <label class="field" style="margin-top:12px">
+            <span>Oder alle Mitglieder einer bestehenden Rolle</span>
+            <select id="vonRolle">
+              <option value="">— keine Übernahme —</option>
+              ${rollen.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('')}
+            </select>
+          </label>
         </div>
 
         <div>
           <h3>2. Welche Rolle</h3>
           <label class="field" style="margin:10px 0">
-            <span>Rollen suchen</span>${auswahlFeld('rSuche', 'Rollenname', 'rolle')}
+            <span>Rollen suchen</span>${auswahlFeld('rSuche', 'Rollenname', 'rolle', { filter: true })}
           </label>
           <div class="pick-list" id="rListe"></div>
+          <p class="hint" id="rGewaehlt" style="margin-top:8px"></p>
         </div>
       </div>
 
@@ -2074,7 +2535,7 @@ RENDER.rollen = async (ziel) => {
         <button class="btn primary" id="rLos">Ausführen</button>
       </div>
       <div id="rErgebnis" style="margin-top:16px"></div>
-      <div id="rStatus" style="margin-top:12px"></div>
+      <div id="rAuftrag" style="margin-top:12px"></div>
     </div>
 
     <div class="grid cols-2">
@@ -2083,8 +2544,8 @@ RENDER.rollen = async (ziel) => {
           <p class="muted">Der Bot steht auf Platz ${rollenInfo.bot_top_position}.</p></div>
         <div class="pick-list">
           ${rollen.map((r) => `
-            <div class="pick ${r.manageable ? '' : 'blocked'}" title="${esc(r.blocked_reason || 'Der Bot darf diese Rolle vergeben.')}">
-              <span class="role-dot" style="background:#${(r.color || 0).toString(16).padStart(6, '0')}"></span>
+            <div class="pick nur-lesen ${r.manageable ? '' : 'blocked'}" title="${esc(r.blocked_reason || 'Der Bot darf diese Rolle vergeben.')}">
+              ${rollenPunkt(r)}
               <span class="pick-main"><span class="pick-name">${esc(r.name)}</span>
                 <span class="pick-sub">${r.manageable ? 'vergebbar' : esc(r.blocked_reason || '')}</span></span>
             </div>`).join('')}
@@ -2096,7 +2557,7 @@ RENDER.rollen = async (ziel) => {
         <div class="form-row">
           <label class="field"><span>Name oder Discord-ID</span>
             ${personenFeld('permId')}</label>
-          <div style="display:flex;align-items:flex-end"><button class="btn" id="permGo">Prüfen</button></div>
+          <div class="neben-feld"><button class="btn" id="permGo">Prüfen</button></div>
         </div>
         <div id="permOut" style="margin-top:14px"></div>
       </div>
@@ -2109,6 +2570,32 @@ RENDER.rollen = async (ziel) => {
     </div>`;
 
   // --- Mitglieder- und Rollenauswahl ---
+  // Die Häkchen stehen hier und nicht nur in der Liste: Beim Suchen wird sie
+  // neu gezeichnet, und wer drei Leute nacheinander sucht, will am Ende drei.
+  const gewaehlt = { mPick: new Set(), rPick: new Set() };
+  const zeigeAuswahl = () => {
+    [['mPick', '#mGewaehlt', 'Person', 'Personen'], ['rPick', '#rGewaehlt', 'Rolle', 'Rollen']]
+      .forEach(([art, feld, eins, viele]) => {
+        const n = gewaehlt[art].size;
+        $(feld, ziel).innerHTML = n
+          ? `${n} ${n === 1 ? eins : viele} ausgewählt <button class="link-btn klein" data-leeren="${art}">Auswahl aufheben</button>`
+          : `Noch keine ${eins} ausgewählt.`;
+      });
+    $$('[data-leeren]', ziel).forEach((b) => b.addEventListener('click', () => {
+      gewaehlt[b.dataset.leeren].clear();
+      zeichneMitglieder();
+      zeichneRollen();
+      zeigeAuswahl();
+    }));
+  };
+  ['#mListe', '#rListe'].forEach((liste) => $(liste, ziel).addEventListener('change', (e) => {
+    const art = e.target.className;
+    if (!gewaehlt[art]) return;
+    if (e.target.checked) gewaehlt[art].add(e.target.value);
+    else gewaehlt[art].delete(e.target.value);
+    zeigeAuswahl();
+  }));
+
   const zeichneMitglieder = () => {
     const suche = $('#mSuche', ziel).value.trim().toLowerCase();
     const treffer = mitglieder.filter((m) => {
@@ -2119,7 +2606,8 @@ RENDER.rollen = async (ziel) => {
     $('#mListe', ziel).innerHTML = treffer.length ? treffer.map((m) => {
       const u = m.user || {};
       const name = m.nick || u.global_name || u.username || u.id;
-      return `<label class="pick"><input type="checkbox" class="mPick" value="${esc(u.id)}">
+      return `<label class="pick"><input type="checkbox" class="mPick" value="${esc(u.id)}"
+          ${gewaehlt.mPick.has(u.id) ? 'checked' : ''}>
         <span class="pick-main"><span class="pick-name">${esc(name)}</span>
         <span class="pick-sub mono">${esc(u.id)}</span></span></label>`;
     }).join('') : `<p class="muted" style="padding:12px">Niemand gefunden.</p>`;
@@ -2129,21 +2617,23 @@ RENDER.rollen = async (ziel) => {
     const treffer = rollen.filter((r) => !suche || r.name.toLowerCase().includes(suche));
     $('#rListe', ziel).innerHTML = treffer.map((r) => `
       <label class="pick ${r.manageable ? '' : 'blocked'}" title="${esc(r.blocked_reason || '')}">
-        <input type="checkbox" class="rPick" value="${esc(r.id)}" ${r.manageable ? '' : 'disabled'}>
-        <span class="role-dot" style="background:#${(r.color || 0).toString(16).padStart(6, '0')}"></span>
+        <input type="checkbox" class="rPick" value="${esc(r.id)}" ${r.manageable ? '' : 'disabled'}
+          ${gewaehlt.rPick.has(r.id) ? 'checked' : ''}>
+        ${rollenPunkt(r)}
         <span class="pick-main"><span class="pick-name">${esc(r.name)}</span>
           ${r.manageable ? '' : `<span class="pick-sub">${esc(r.blocked_reason || '')}</span>`}</span>
-      </label>`).join('');
+      </label>`).join('') || '<p class="muted" style="padding:12px">Keine Rolle gefunden.</p>';
   };
   $('#mSuche', ziel).addEventListener('input', zeichneMitglieder);
   $('#rSuche', ziel).addEventListener('input', zeichneRollen);
   zeichneMitglieder();
   zeichneRollen();
+  zeigeAuswahl();
 
   const sammle = () => ({
     guild_id: gid,
-    user_ids: $$('.mPick:checked', ziel).map((c) => c.value),
-    role_ids: $$('.rPick:checked', ziel).map((c) => c.value),
+    user_ids: [...gewaehlt.mPick],
+    role_ids: [...gewaehlt.rPick],
     action: $('#rAktion', ziel).value,
     reason: $('#rGrund', ziel).value || 'Über Kartenbot Web',
     from_role_id: $('#vonRolle', ziel).value || null,
@@ -2154,14 +2644,14 @@ RENDER.rollen = async (ziel) => {
     const z = d.zusammenfassung;
     // Nur im Modus „Direkt“: Dort meldet Discord sofort, was geklappt hat.
     const offen = d.fehlgeschlagen || [];
-    const anzahl = d.ausgefuehrt === undefined ? z.aenderungen : `${d.ausgefuehrt} von ${z.aenderungen}`;
+    const geschafft = d.ausgefuehrt === undefined ? '' : `${num(d.ausgefuehrt)} von `;
     $('#rErgebnis', ziel).innerHTML = `
       <div class="notice ${d.trockenlauf ? '' : offen.length ? 'warn' : 'ok'}">
         <strong>${d.trockenlauf ? 'Vorschau — es wurde nichts verändert.' : 'Ausgeführt.'}</strong><br>
-        ${anzahl} Änderung(en) bei ${z.mitglieder} Mitglied(ern) und ${z.rollen} Rolle(n).
+        ${geschafft}${anzahl(z.aenderungen, 'Änderung', 'Änderungen')} bei
+        ${anzahl(z.mitglieder, 'Mitglied', 'Mitgliedern')} und ${anzahl(z.rollen, 'Rolle', 'Rollen')}.
         ${nichtGeklapptText(offen)}
-        ${z.ohne_wirkung ? `<br>${z.ohne_wirkung} ohne Wirkung (schon im Zielzustand).` : ''}
-        ${d.auftrag ? `<br>Auftrag ${d.auftrag.id} läuft — der Fortschritt erscheint gleich.` : ''}
+        ${z.ohne_wirkung ? `<br>${num(z.ohne_wirkung)} ohne Wirkung, weil es schon so ist.` : ''}
         ${d.hinweis ? `<br>${esc(d.hinweis)}` : ''}
       </div>
       ${z.abgelehnte_rollen.length ? `<div class="notice warn" style="margin-top:10px">
@@ -2173,21 +2663,30 @@ RENDER.rollen = async (ziel) => {
         ${d.vorschau.slice(0, 200).map((v) => `<tr><td>${esc(v.name)}</td><td>${esc(v.role_name)}</td>
           <td>${zustandsText(v.zustand)}</td></tr>`).join('')}
         </tbody></table></div>` : ''}`;
+    $('#rAuftrag', ziel).innerHTML = '';
     if (offen.length) meldeNichtGeklappt(offen);
-    if (d.auftrag) beobachteAuftrag(d.auftrag.id, $('#rStatus', ziel));
+    if (d.auftrag) beobachteAuftrag(d.auftrag.id, $('#rAuftrag', ziel), () => ladeVerlauf());
+  };
+
+  // Ohne Auswahl fragt die Seite nach, statt eine leere Vorschau zu zeigen.
+  const vollstaendig = (daten) => {
+    if (!daten.role_ids.length) { toast('Bitte mindestens eine Rolle auswählen.', 'bad'); return false; }
+    if (!daten.user_ids.length && !daten.from_role_id) {
+      toast('Bitte Mitglieder auswählen oder eine Rolle zum Übernehmen wählen.', 'bad');
+      return false;
+    }
+    return true;
   };
 
   $('#rProbe', ziel).addEventListener('click', async () => {
+    if (!vollstaendig(sammle())) return;
     try { zeigeErgebnis(await api('/api/roles/apply', { json: { ...sammle(), dry_run: true } })); }
     catch (e) { fehler(e); }
   });
 
-  $('#rLos', ziel).addEventListener('click', async () => {
+  $('#rLos', ziel).addEventListener('click', (e) => gesperrt(e.currentTarget, async () => {
     const daten = sammle();
-    if (!daten.role_ids.length) return toast('Bitte mindestens eine Rolle auswählen.', 'bad');
-    if (!daten.user_ids.length && !daten.from_role_id) {
-      return toast('Bitte Mitglieder auswählen oder eine Rolle zum Übernehmen wählen.', 'bad');
-    }
+    if (!vollstaendig(daten)) return;
     let probe;
     try { probe = await api('/api/roles/apply', { json: { ...daten, dry_run: true } }); }
     catch (e) { return fehler(e); }
@@ -2198,8 +2697,9 @@ RENDER.rollen = async (ziel) => {
     const ok = await bestaetige({
       titel: daten.action === 'add' ? 'Rollen wirklich vergeben?' : 'Rollen wirklich entziehen?',
       warnung: 'Rollen können Rechte auf dem Server verändern. Bitte kurz prüfen.',
-      vorschau: `<div class="notice"><strong>${z.aenderungen} Änderung(en)</strong> bei
-        ${z.mitglieder} Mitglied(ern).${z.ohne_wirkung ? ` ${z.ohne_wirkung} bleiben unberührt.` : ''}</div>
+      vorschau: `<div class="notice"><strong>${anzahl(z.aenderungen, 'Änderung', 'Änderungen')}</strong> bei
+        ${anzahl(z.mitglieder, 'Mitglied', 'Mitgliedern')}.${z.ohne_wirkung
+          ? ` ${num(z.ohne_wirkung)} ${z.ohne_wirkung === 1 ? 'bleibt' : 'bleiben'} unberührt.` : ''}</div>
         <div class="table-wrap" style="margin-top:12px;max-height:280px;overflow-y:auto">
         <table><thead><tr><th>Mitglied</th><th>Rolle</th><th>Ergebnis</th></tr></thead><tbody>
         ${probe.vorschau.filter((v) => v.zustand.startsWith('wird')).slice(0, 100)
@@ -2214,8 +2714,12 @@ RENDER.rollen = async (ziel) => {
       zeigeErgebnis(await api('/api/roles/apply', { json: daten }));
       ladeVerlauf();
     } catch (e) { fehler(e); }
-  });
+  }));
 
+  $('#permId', ziel).addEventListener('keydown', (e) => {
+    const vorschlaege = e.target.closest('[data-pfeld]').querySelector('.pfeld-liste');
+    if (e.key === 'Enter' && vorschlaege.hidden) $('#permGo', ziel).click();
+  });
   $('#permGo', ziel).addEventListener('click', async () => {
     const id = personWert($('#permId', ziel));
     if (!id) return;
@@ -2237,12 +2741,11 @@ RENDER.rollen = async (ziel) => {
     try {
       const d = await api(`/api/roles/${gid}/history?limit=60`);
       $('#verlaufListe', ziel).innerHTML = d.verlauf.length ? d.verlauf.map((v) => `
-        <div class="bar-row"><span class="name">
-          ${person(v.user_id)} ·
-          ${v.action === 'add' ? 'bekam' : 'verlor'} Rolle ${rollenName(v.role_id)}
-          ${v.actor ? ` · durch ${esc(v.actor)}` : ''}</span>
-          <span class="val">${zeitpunkt(v.created_at)}</span></div>`).join('')
+        ${zeile(`${person(v.user_id)} ${v.action === 'add' ? 'bekam' : 'verlor'} ${rollenName(v.role_id)}
+          ${v.actor ? `<span class="muted">durch ${esc(v.actor)}</span>` : ''}`,
+          `<span class="muted">${zeitpunkt(v.created_at)}</span>`)}`).join('')
         : leer('Über diese Website wurde hier noch keine Rolle vergeben.');
+      ladeNamenNach(d.verlauf.map((v) => v.user_id));
     } catch (e) { $('#verlaufListe', ziel).innerHTML = `<div class="notice bad">${esc(e.message)}</div>`; }
   };
   ladeVerlauf();
@@ -2259,6 +2762,15 @@ function keinServerHinweis() {
     Trage <span class="mono">BOT_TOKEN</span> in die Datei <span class="mono">web/.env</span> ein
     und starte den Dienst neu. Alle anderen Bereiche funktionieren auch ohne.
   </div>`;
+}
+
+/* „1 Änderung", „3 Änderungen". */
+function anzahl(n, eins, viele) { return `${num(n)} ${n === 1 ? eins : viele}`; }
+
+/* Farbe 0 heißt bei Discord „keine Farbe“. Schwarz wäre im Dunkeln unsichtbar. */
+function rollenPunkt(r) {
+  const farbe = r.color ? `#${r.color.toString(16).padStart(6, '0')}` : 'var(--muted)';
+  return `<span class="role-dot" style="background:${farbe}"></span>`;
 }
 
 function zustandsText(zustand) {
@@ -2285,6 +2797,12 @@ RENDER.analyse = async (ziel) => {
     api(`/api/scan/${gid}/profiles?limit=1000`),
   ]);
   const kanaele = kanalInfo.kanaele || [];
+  merkeKanaele(kanaele);
+  setzeQuelle('frei', profile.profile.map((p) => ({
+    id: p.user_id,
+    name: (p.stats && p.stats.name) || STATE.namen[p.user_id] || p.user_id,
+    unter: (p.tags || []).map((t) => t.label || t).join(', '),
+  })));
 
   ziel.innerHTML = `
     <div class="panel">
@@ -2295,7 +2813,7 @@ RENDER.analyse = async (ziel) => {
       <div class="grid cols-2">
         <div>
           <h3>Kanäle</h3>
-          <div style="display:flex;gap:8px;margin:10px 0">
+          <div class="umschalter" style="margin:10px 0">
             <button class="btn sm ghost" id="kAlle">Alle</button>
             <button class="btn sm ghost" id="kKeine">Keine</button>
           </div>
@@ -2307,16 +2825,16 @@ RENDER.analyse = async (ziel) => {
         </div>
         <div>
           <h3>Zeitraum</h3>
-          <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
+          <div class="pick-list" style="margin-top:10px" role="radiogroup" aria-label="Zeitraum">
             ${Object.entries(SCAN_ZEITRAEUME).map(([k, l]) => `
               <label class="pick"><input type="radio" name="zeitraum" value="${k}"
                 ${k === '3m' ? 'checked' : ''}>
                 <span class="pick-main"><span class="pick-name">${l}</span></span></label>`).join('')}
           </div>
-          <label class="pick" style="margin-top:14px">
+          <label class="field schalter" style="margin-top:16px">
             <input type="checkbox" id="kiAn">
-            <span class="pick-main"><span class="pick-name">Zusätzlich mit KI einschätzen</span>
-              <span class="pick-sub">Nur wirksam, wenn die KI in den Einstellungen erlaubt ist.</span></span>
+            <span>Zusätzlich mit KI einschätzen</span>
+            <span class="hint">Nur wirksam, wenn die KI in den Einstellungen erlaubt ist.</span>
           </label>
           <div class="form-actions">
             <button class="btn primary" id="scanLos">Auswertung starten</button>
@@ -2328,15 +2846,10 @@ RENDER.analyse = async (ziel) => {
 
     <div class="panel">
       <div class="panel-head"><h2>Ergebnisse</h2>
-        <p class="muted">${num(profile.profile.length)} Mitglieder ausgewertet.
-          ${setzeQuelle('frei', profile.profile.map((p) => ({
-            id: p.user_id,
-            name: (p.stats && p.stats.name) || STATE.namen[p.user_id] || p.user_id,
-            unter: (p.tags || []).map((t) => t.label || t).join(', '),
-          }))) || ''}</p>
-        <div class="spacer"></div>
-        <div style="max-width:260px;width:100%">${auswahlFeld('pSuche', 'Name oder Einordnung suchen', 'frei')}</div>
+        <p class="muted">${anzahl(profile.profile.length, 'Mitglied', 'Mitglieder')} ausgewertet.</p>
       </div>
+      <div class="field" style="margin-bottom:14px">${auswahlFeld('pSuche', 'Name oder Einordnung suchen', 'frei',
+        { filter: true, name: 'Ergebnisse durchsuchen' })}</div>
       <div id="pListe"></div>
     </div>
 
@@ -2344,11 +2857,11 @@ RENDER.analyse = async (ziel) => {
       <div class="panel-head"><h3>Frühere Läufe</h3></div>
       ${laeufe.laeufe.length ? laeufe.laeufe.map((l) => `
         <details class="info-row">
-          <summary><span class="tag ${l.status === 'done' ? 'ok' : l.status === 'failed' ? 'bad' : 'warn'}">${esc(l.status)}</span>
+          <summary>${statusTag(l.status)}
             <span>${esc(SCAN_ZEITRAEUME[l.range_key] || l.range_key || '')}</span>
-            <span class="muted">${zeitpunkt(l.started_at)}</span></summary>
+            <span class="muted rechts">${zeitpunkt(l.started_at)}</span></summary>
           <div class="why">
-            ${num(l.messages_seen)} Nachrichten, ${num(l.members_seen)} Mitglieder.
+            ${anzahl(l.messages_seen, 'Nachricht', 'Nachrichten')}, ${anzahl(l.members_seen, 'Mitglied', 'Mitglieder')}.
             ${l.error ? `<br><strong>Fehler:</strong> ${esc(l.error)}` : ''}
             ${(l.summary && l.summary.uebersprungene_kanaele || []).length ?
               `<br>Übersprungen: ${l.summary.uebersprungene_kanaele.map((u) =>
@@ -2370,9 +2883,9 @@ RENDER.analyse = async (ziel) => {
     $('#pListe', ziel).innerHTML = treffer.length ? treffer.slice(0, 300).map((p) => {
       const s = p.stats || {};
       return `<details class="info-row">
-        <summary><strong>${s.name ? esc(s.name) : person(p.user_id)}</strong>
+        <summary><strong>${s.name ? esc(s.name) : person(p.user_id, { fest: true })}</strong>
           ${(p.tags || []).map((t) => `<span class="tag accent">${esc(t.label || t)}</span>`).join('')}
-          <span class="muted" style="margin-left:auto">${num(s.nachrichten || 0)} Nachr.</span></summary>
+          <span class="muted rechts">${num(s.nachrichten || 0)} Nachr.</span></summary>
         <div class="why">
           ${(p.tags || []).map((t) => `<div style="margin-bottom:6px"><strong>${esc(t.label || t)}:</strong>
             ${esc(t.grund || '')}</div>`).join('') || 'Keine Auffälligkeiten.'}
@@ -2382,13 +2895,18 @@ RENDER.analyse = async (ziel) => {
             Reaktionen ${s.reaktionen_pro_nachricht || 0}/Nachricht · Kanäle ${s.kanaele || 0}
           </div>
           ${p.ai_summary ? `<div class="notice" style="margin-top:10px">${esc(p.ai_summary)}</div>` : ''}
+          <button class="btn sm" data-spieler data-person="${esc(p.user_id)}"
+            style="margin-top:12px">Alles zu dieser Person</button>
         </div>
       </details>`;
-    }).join('') : leer('Noch keine Auswertung vorhanden — starte oben eine.', '🔬');
+    }).join('') : profile.profile.length ? leer('Niemand passt zu dieser Suche.', '🔍')
+      : leer('Noch keine Auswertung vorhanden — starte oben eine.', '🔬');
+    ladeNamenNach(treffer.slice(0, 300).filter((p) => !p.stats?.name).map((p) => p.user_id));
   };
   $('#pSuche', ziel).addEventListener('input', zeichneProfile);
   zeichneProfile();
 
+  const scanFertig = () => zeichne('analyse', { leise: true });
   $('#scanLos', ziel).addEventListener('click', async () => {
     const kanalIds = $$('.cPick:checked', ziel).map((c) => c.value);
     const zeitraum = ($('input[name="zeitraum"]:checked', ziel) || {}).value || '3m';
@@ -2400,7 +2918,7 @@ RENDER.analyse = async (ziel) => {
       gefahr: false,
       knopfText: 'Ja, starten',
       vorschau: `<div class="notice">
-        <strong>${kanalIds.length} Kanal/Kanäle</strong>, Zeitraum: <strong>${SCAN_ZEITRAEUME[zeitraum]}</strong>.<br><br>
+        <strong>${anzahl(kanalIds.length, 'Kanal', 'Kanäle')}</strong>, Zeitraum: <strong>${SCAN_ZEITRAEUME[zeitraum]}</strong>.<br><br>
         Der Bot liest die Nachrichten in kleinen Häppchen mit Pausen — er bleibt dabei normal
         bedienbar. Je nach Größe kann das einige Minuten bis Stunden dauern. Du kannst jederzeit
         abbrechen, und du musst die Seite nicht offen lassen.<br><br>
@@ -2414,13 +2932,13 @@ RENDER.analyse = async (ziel) => {
       });
       if (auftrag.uebersprungen) return toast(auftrag.hinweis, '');
       toast('Auswertung gestartet.', 'ok');
-      beobachteAuftrag(auftrag.id, $('#scanStatus', ziel));
+      beobachteAuftrag(auftrag.id, $('#scanStatus', ziel), scanFertig);
     } catch (e) { fehler(e); }
   });
 
   const laufend = await api(`/api/jobs?guild_id=${gid}`).catch(() => null);
   const offen = laufend && laufend.laufend.find((j) => j.kind === 'scan.history');
-  if (offen) beobachteAuftrag(offen.id, $('#scanStatus', ziel));
+  if (offen) beobachteAuftrag(offen.id, $('#scanStatus', ziel), scanFertig);
 };
 
 /* Einzelne Rollen, die der Bot trotz fertigem Auftrag nicht setzen konnte. */
@@ -2441,77 +2959,66 @@ function meldeNichtGeklappt(offen) {
   toast(`Nicht alles hat geklappt (${offen.length}): ${offen[0].grund}`, 'bad');
 }
 
-/* Fortschritt eines Auftrags verfolgen. */
-function beobachteAuftrag(id, box) {
-  const ziel = box || null;
-  if (STATE.jobTimer) clearInterval(STATE.jobTimer);
+/* Fortschritt eines Auftrags verfolgen, in einem Kasten der Seite.
+   Es wird immer nur einer verfolgt. Kommt ein neuer dazu oder wurde der
+   Kasten inzwischen neu gezeichnet, hört der alte von selbst auf. */
+function beobachteAuftrag(id, box, danach = null) {
+  const lauf = ++STATE.auftragLauf;
+  let aussetzer = 0;
+  let abbrechen = false;
 
   const tick = async () => {
+    if (lauf !== STATE.auftragLauf || !box || !box.isConnected) return;
     let job;
-    try { job = await api(`/api/jobs/${id}`); }
-    catch (e) {
-      if (STATE.jobTimer !== timer) return;
-      beende();
-      fehler(e);
+    try {
+      job = await api(`/api/jobs/${id}`);
+      aussetzer = 0;
+    } catch (e) {
+      // Ein kurzer Aussetzer im Netz ist kein Grund aufzugeben - der Auftrag
+      // läuft im Bot ja weiter.
+      aussetzer += 1;
+      if (aussetzer < 5) { setTimeout(tick, 5000); return; }
+      box.innerHTML = `<div class="notice warn">Der Fortschritt lässt sich gerade nicht abrufen
+        (${esc(e.message)}). Der Auftrag läuft im Bot weiter — lade die Seite später neu.</div>`;
       return;
     }
-    // Inzwischen beendet oder von einem anderen Auftrag abgeloest.
-    if (STATE.jobTimer !== timer) return;
+    if (lauf !== STATE.auftragLauf || !box.isConnected) return;
 
     const fertig = ['done', 'failed', 'cancelled'].includes(job.status);
     const offen = nichtGeklappt(job);
-    if (ziel) {
-      ziel.innerHTML = `
-        <div class="notice ${job.status === 'failed' ? 'bad' : offen.length ? 'warn' : job.status === 'done' ? 'ok' : ''}">
-          <strong>${esc(job.kind_label)}</strong> — ${esc(zustandName(job.status))}
-          ${job.stage ? `<br><span class="muted">${esc(job.stage)}</span>` : ''}
-          ${job.total ? `<div class="progress" style="margin-top:10px">
-            <i style="width:${job.percent || 0}%"></i></div>
-            <span class="muted" style="font-size:.8rem">${job.progress} von ${job.total}</span>` : ''}
-          ${job.error ? `<br>${esc(job.error)}` : ''}
-          ${nichtGeklapptText(offen)}
-          ${!fertig ? `<div style="margin-top:10px">
-            <button class="btn sm danger" id="jobStop">Abbrechen</button></div>` : ''}
-        </div>`;
-      const stop = $('#jobStop', ziel);
-      if (stop) {
-        stop.addEventListener('click', async () => {
-          try { await api(`/api/jobs/${id}/cancel`, { method: 'POST' }); toast('Abbruch angefordert.', ''); }
-          catch (e) { fehler(e); }
-        });
-      }
-    }
-    if (!fertig) return;
+    box.innerHTML = `
+      <div class="notice ${job.status === 'failed' ? 'bad' : offen.length ? 'warn' : job.status === 'done' ? 'ok' : ''}">
+        <strong>${esc(job.kind_label)}</strong> — ${esc(zustandName(job.status))}
+        ${job.stage ? `<br><span class="muted">${esc(job.stage)}</span>` : ''}
+        ${job.total ? `<div class="progress" style="margin-top:10px">
+          <i style="width:${job.percent || 0}%"></i></div>
+          <span class="muted" style="font-size:.8rem">${num(job.progress)} von ${num(job.total)}</span>` : ''}
+        ${job.error ? `<br>${esc(job.error)}` : ''}
+        ${nichtGeklapptText(offen)}
+        ${fertig ? '' : `<div style="margin-top:10px">
+          <button class="btn sm danger" data-stopp ${abbrechen ? 'disabled' : ''}>${
+            abbrechen ? 'Wird abgebrochen …' : 'Abbrechen'}</button></div>`}
+      </div>`;
+    const stopp = $('[data-stopp]', box);
+    if (stopp) stopp.addEventListener('click', async () => {
+      abbrechen = true;
+      stopp.disabled = true;
+      stopp.textContent = 'Wird abgebrochen …';
+      try { await api(`/api/jobs/${id}/cancel`, { method: 'POST' }); }
+      catch (e) { abbrechen = false; fehler(e); }
+    });
 
-    beende();
+    if (!fertig) { setTimeout(tick, 2500); return; }
     if (job.status === 'failed') {
       toast(`„${job.kind_label}“ fehlgeschlagen: ${job.error || 'ohne Angabe eines Grundes'}`, 'bad');
     } else if (offen.length) {
       meldeNichtGeklappt(offen);
     } else if (job.status === 'done') {
-      toast('Auftrag fertig.', 'ok');
+      toast(`${job.kind_label}: fertig.`, 'ok');
     }
-    if (STATE.tab === 'analyse' && job.kind === 'scan.history' && job.status === 'done') {
-      zeichne('analyse', { leise: true });
-    }
-    // Nach einem Testlauf das Ergebnis nachladen. Auch nach einem Abbruch,
-    // denn auch der hinterlaesst ein Teilergebnis.
-    if (STATE.tab === 'karten' && job.kind === 'cards.testlauf'
-        && ['done', 'cancelled'].includes(job.status)) {
-      ladeTestlaufErgebnis((job.payload || {}).karte).catch(fehler);
-    }
-    // Der Kontrollkampf hinterlaesst kein gespeichertes Ergebnis wie der
-    // Testlauf - sein Protokoll steckt im Auftrag selbst. Also von dort
-    // anzeigen, statt die Seite neu zu zeichnen.
-    if (job.kind === 'cards.kikampf' && job.status === 'done' && job.result) {
-      const kk = $('#kkErgebnis');
-      if (kk) kk.innerHTML = kiKampfErgebnis(job.result);
-    }
+    // Auch nach einem Abbruch: Der hinterlaesst oft ein Teilergebnis.
+    if (danach && job.status !== 'failed') danach(job);
   };
-
-  const timer = setInterval(tick, 2500);
-  const beende = () => { clearInterval(timer); STATE.jobTimer = null; };
-  STATE.jobTimer = timer;
   tick();
 }
 
@@ -2521,6 +3028,13 @@ function zustandName(status) {
 }
 
 /* --------------------------------------------------------------- Steuerung */
+const BOTWERT_TEXT = {
+  heartbeat_at: 'Letztes Lebenszeichen', started_at: 'Bot gestartet am',
+  presence_status: 'Status in Discord', 'invite.max_member_age_days': 'Einladung zählt bis (Tage nach Beitritt)',
+  migration_reset_buffs_2026_02_21: 'Umstellung: Verbesserungen zurückgesetzt',
+  migration_remove_invalid_damage_buffs_2026_03_17: 'Umstellung: ungültige Verbesserungen entfernt',
+};
+
 RENDER.steuerung = async (ziel) => {
   const gid = STATE.guildId;
   // Die Kanalliste kommt von Discord, die Freigaben aus der Datenbank des Bots.
@@ -2530,6 +3044,7 @@ RENDER.steuerung = async (ziel) => {
   ]);
   const server = d.server || [];
   const kanaele = (kanalInfo && kanalInfo.kanaele) || [];
+  merkeKanaele(kanaele);       // vor dem Zeichnen, sonst stehen dort Nummern
   const eigene = server.find((s) => String(s.guild_id) === String(gid));
   const frei = new Set((eigene ? eigene.erlaubte_kanaele : []).map(String));
 
@@ -2537,19 +3052,19 @@ RENDER.steuerung = async (ziel) => {
     ${gid ? `
     <div class="panel">
       <div class="panel-head"><h2>Kanal-Freigaben</h2>
-        <p class="muted">Wo der Bot auf Befehle antwortet. ${frei.size
+        <p class="muted">Wo der Bot auf „${esc(serverName(gid))}“ auf Befehle antwortet. ${frei.size
           ? `Zurzeit <strong>${frei.size}</strong> ${frei.size === 1 ? 'Kanal' : 'Kanäle'} freigegeben —
              überall sonst bleibt er still.`
           : '<strong>Zurzeit ist kein Kanal freigegeben</strong>, der Bot antwortet auf diesem Server nirgends. '
             + 'Gib mindestens einen Kanal frei, damit er Befehle annimmt.'}</p></div>
       ${kanaele.length ? `
-        <div class="pick-list" id="kanalListe">
+        <div class="pick-list rollbar" id="kanalListe" style="max-height:320px">
           ${kanaele.map((c) => `
             <label class="pick">
               <input type="checkbox" class="kPick" value="${esc(c.id)}"
                      ${frei.has(String(c.id)) ? 'checked' : ''}>
-              <span><strong>#${esc(c.name)}</strong>
-                ${c.kategorie ? `<br><span class="muted">${esc(c.kategorie)}</span>` : ''}</span>
+              <span class="pick-main"><strong class="pick-name">#${esc(c.name)}</strong>
+                ${c.kategorie ? `<span class="pick-sub">${esc(c.kategorie)}</span>` : ''}</span>
             </label>`).join('')}
         </div>`
         : leer('Keine Kanäle gefunden. Ist der Bot-Token hinterlegt?')}
@@ -2559,13 +3074,13 @@ RENDER.steuerung = async (ziel) => {
       <div class="panel-head"><h2>Schalter je Server</h2>
         <p class="muted">Wirken sofort — genau wie im Entwicklerpanel des Bots.</p></div>
       ${server.length ? server.map((s) => `
-        <details class="info-row" open>
-          <summary><strong class="mono">${esc(s.guild_id)}</strong>
+        <details class="info-row" open data-merke="s${esc(s.guild_id)}">
+          <summary><strong title="${esc(s.guild_id)}">${esc(serverName(s.guild_id))}</strong>
             ${s.wartungsmodus ? '<span class="tag warn">Wartung</span>' : ''}
             ${s.alpha ? '<span class="tag accent">Alpha</span>' : ''}
             ${s.beta ? '<span class="tag accent">Beta</span>' : ''}</summary>
           <div class="why">
-            <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">
+            <div class="umschalter" style="margin-top:6px">
               ${schalter(s.guild_id, 'maintenance_mode', 'Wartungsmodus', s.wartungsmodus)}
               ${schalter(s.guild_id, 'alpha_enabled', 'Alpha-Phase', s.alpha)}
               ${schalter(s.guild_id, 'beta_enabled', 'Beta-Phase', s.beta)}
@@ -2580,10 +3095,10 @@ RENDER.steuerung = async (ziel) => {
     <div class="panel">
       <div class="panel-head"><h3>Interne Werte des Bots</h3>
         <p class="muted">Zur Kontrolle — hier wird nichts verändert.</p></div>
-      <div class="table-wrap"><table><thead><tr><th>Schlüssel</th><th>Wert</th></tr></thead><tbody>
-        ${Object.entries(d.bot || {}).map(([k, v]) =>
-          `<tr><td class="mono">${esc(k)}</td><td class="mono">${esc(v)}</td></tr>`).join('')}
-      </tbody></table></div>
+      ${Object.entries(d.bot || {}).map(([k, v]) => `<div class="bar-row">
+        <span class="name" title="${esc(k)}">${esc(BOTWERT_TEXT[k] || k)}</span>
+        <span class="val" title="${esc(v)}">${/_at$/.test(k) && Number(v) ? zeitpunkt(Number(v)) : esc(v)}</span></div>`).join('')
+        || leer('Der Bot hat noch nichts abgelegt.')}
     </div>
 
     <div class="panel">
@@ -2593,7 +3108,6 @@ RENDER.steuerung = async (ziel) => {
       <div class="form-actions" style="margin-top:12px">
         <a class="btn" href="/api/datenbank/sicherung" download>Kopie herunterladen</a>
         <a class="btn ghost" href="/api/bericht.csv?bereich=spieler" download>Spieler als CSV</a>
-        <a class="btn ghost" href="/api/bericht.csv?bereich=protokoll" download>Protokoll als CSV</a>
       </div>
     </div>
 
@@ -2601,12 +3115,6 @@ RENDER.steuerung = async (ziel) => {
       <div class="panel-head"><h3>Papierkorb</h3>
         <p class="muted">Gelöschtes bleibt hier liegen und lässt sich zurückholen.</p></div>
       <div id="papierkorbListe"><div class="skeleton"></div></div>
-    </div>
-
-    <div class="panel">
-      <div class="panel-head"><h3>Protokoll der Website</h3>
-        <p class="muted">Jede Aktion, die hier ausgelöst wurde.</p></div>
-      <div id="auditListe"><div class="skeleton"></div></div>
     </div>`;
 
   // Zustand der Datenbank
@@ -2626,25 +3134,19 @@ RENDER.steuerung = async (ziel) => {
     try {
       const d = await api('/api/papierkorb');
       box.innerHTML = d.eintraege.length ? d.eintraege.map((e) => `
-        <div class="bar-row"><span class="name">
-          <strong>${esc(e.titel)}</strong>
-          <span class="muted"> · ${e.anzahl} ${e.anzahl === 1 ? 'Eintrag' : 'Einträge'}
-          ${e.actor ? ` · durch ${esc(e.actor)}` : ''}</span>
-          ${e.zurueckgeholt_am ? '<span class="tag ok">zurückgeholt</span>' : ''}
-        </span>
-        <span class="val" style="display:flex;gap:6px;align-items:center">
-          <span class="muted">${zeitpunkt(e.erstellt_am)}</span>
-          ${e.zurueckgeholt_am ? '' :
-            `<button class="btn sm" data-zurueck="${e.id}">Zurückholen</button>`}
-          <button class="btn sm danger" data-weg="${e.id}">Endgültig weg</button>
-        </span></div>`).join('')
+        ${zeile(`<strong>${esc(e.titel)}</strong>
+          <span class="muted">· ${anzahl(e.anzahl, 'Eintrag', 'Einträge')}
+          ${e.actor ? `· durch ${esc(e.actor)}` : ''} · ${zeitpunkt(e.erstellt_am)}</span>
+          ${e.zurueckgeholt_am ? '<span class="tag ok">zurückgeholt</span>' : ''}`,
+          `${e.zurueckgeholt_am ? '' : `<button class="btn sm" data-zurueck="${e.id}">Zurückholen</button>`}
+           <button class="btn sm danger" data-weg="${e.id}">Endgültig löschen</button>`)}`).join('')
         : leer(`Nichts im Papierkorb. Gelöschtes bleibt ${d.aufbewahrung_tage} Tage liegen.`);
 
       $$('[data-zurueck]', box).forEach((b) => b.addEventListener('click', async () => {
         try {
           const r = await api(`/api/papierkorb/${b.dataset.zurueck}/zurueckholen`, { method: 'POST' });
           toast(`${r.gesamt} ${r.gesamt === 1 ? 'Eintrag' : 'Einträge'} zurückgeholt.`, 'ok');
-          if (r.fehler && r.fehler.length) toast(`Teilweise fehlgeschlagen: ${esc(r.fehler[0])}`, 'bad');
+          if (r.fehler && r.fehler.length) toast(`Teilweise fehlgeschlagen: ${r.fehler[0]}`, 'bad');
           ladePapierkorb();
         } catch (e) { fehler(e); }
       }));
@@ -2665,8 +3167,6 @@ RENDER.steuerung = async (ziel) => {
     } catch (e) { box.innerHTML = `<div class="notice bad">${esc(e.message)}</div>`; }
   };
   ladePapierkorb();
-
-  merkeKanaele(kanaele);
 
   // Ein Häkchen gibt einen Kanal frei oder sperrt ihn wieder.
   $$('.kPick', ziel).forEach((box) => box.addEventListener('change', async () => {
@@ -2695,7 +3195,7 @@ RENDER.steuerung = async (ziel) => {
           try {
             await api('/api/actions/channel',
                       { json: { guild_id: gid, channel_id: box.value, allow: vorher } });
-            zeichne('steuerung');
+            zeichne('steuerung', { leise: true });
           } catch (e) { fehler(e); }
         },
       });
@@ -2718,30 +3218,377 @@ RENDER.steuerung = async (ziel) => {
         run: async () => {
           try {
             await api('/api/actions/flag', { json: { guild_id: guild, flag, enabled: !neu } });
-            zeichne('steuerung');
+            zeichne('steuerung', { leise: true });
           } catch (e) { fehler(e); }
         },
       });
-      zeichne('steuerung');
+      zeichne('steuerung', { leise: true });
     } catch (e) { fehler(e); }
   }));
 
-  try {
-    const a = await api('/api/audit?limit=60');
-    $('#auditListe', ziel).innerHTML = a.eintraege.length ? a.eintraege.map((e) => `
-      <div class="bar-row"><span class="name">
-        ${e.ok ? '' : '<span class="tag bad">Fehler</span> '}
-        <strong>${esc(aktionText(e.action))}</strong> ${e.target ? `· ${/^\d+$/.test(e.target) ? person(e.target) : esc(e.target)}` : ''}
-        ${e.detail ? `· ${esc(e.detail)}` : ''} <span class="muted">(${esc(e.actor || '?')})</span></span>
-      <span class="val">${zeitpunkt(e.created_at)}</span></div>`).join('')
-      : leer('Noch keine Aktionen protokolliert.');
-  } catch (e) { $('#auditListe', ziel).innerHTML = `<div class="notice bad">${esc(e.message)}</div>`; }
 };
 
 function schalter(guild, flag, label, aktiv) {
   return `<button class="btn sm ${aktiv ? 'primary' : 'ghost'}" data-flag="${esc(flag)}"
-    data-guild="${esc(guild)}" data-wert="${aktiv ? '1' : '0'}"
+    data-guild="${esc(guild)}" data-wert="${aktiv ? '1' : '0'}" aria-pressed="${Boolean(aktiv)}"
     >${esc(label)}: ${aktiv ? 'an' : 'aus'}</button>`;
+}
+
+/* ------------------------------------------------------------- Live-Betrieb */
+const OFFENE_SITZUNG = ['active', 'running', 'pending'];
+const FERTIGER_THREAD = ['closed', 'archived', 'done', 'finished', 'deleted'];
+
+RENDER.betrieb = async (ziel) => {
+  const d = await api('/api/betrieb');
+  merkeNamen(d.namen);
+  const w = STATE.betrieb;
+  const darfDiscord = Boolean(STATE.auth && STATE.auth.may_critical);
+  const offeneSitzung = (x) => OFFENE_SITZUNG.includes(x.status);
+  const offenerThread = (x) => !FERTIGER_THREAD.includes(x.status);
+  const sitzungen = d.sitzungen.filter((x) => w.sitzungen === 'alle' || offeneSitzung(x));
+  const threads = d.threads.filter((x) => w.threads === 'alle' || offenerThread(x));
+  const wann = (z) => `<span class="muted">${vorWieLange(z)}</span>`;
+  const anfragen = [
+    ...d.kampfanfragen.map((a) => ({ am: a.created_at, text: `<span class="tag">Kampf</span>
+      ${person(a.challenger_id)} fordert ${person(a.challenged_id)} heraus${
+      a.challenger_card ? ` <span class="muted">mit ${esc(a.challenger_card)}</span>` : ''}` })),
+    ...d.einladungen.map((a) => ({ am: a.created_at, text: `<span class="tag">Einladung</span>
+      ${person(a.inviter_id)} hat ${person(a.invitee_id)} eingeladen` })),
+  ].sort((a, b) => b.am - a.am);
+  const aufraeumen = [['sitzungen', 'Sitzungen'], ['threads', 'Threads'], ['timer', 'Timer']];
+
+  ziel.innerHTML = `
+    <div class="grid cols-4">
+      ${stat('Offene Sitzungen', num(d.zahlen.sitzungen_offen), 'Kämpfe und Missionen')}
+      ${stat('Offene Threads', num(d.zahlen.threads_offen), 'vom Bot in Discord angelegt')}
+      ${stat('Laufende Timer', num(d.zahlen.timer), 'warten auf einen Zug')}
+      ${stat('Handelsposten', num(d.zahlen.handelsposten), 'offene Angebote')}
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Sitzungen</h2>
+        <p class="muted">Jeder Kampf und jede Mission, an die sich der Bot erinnert.</p>
+        <div class="spacer"></div>
+        ${umschalter('sitzungen', w.sitzungen, [['offen', 'Offen', d.zahlen.sitzungen_offen], ['alle', 'Alle']])}</div>
+      <div class="rollbar" id="bSitzungen">
+        ${sitzungen.map((x) => zeile(`<strong>${esc(artText(x.kind))}</strong> ${statusTag(x.status)}
+          <span class="muted">Nr. ${esc(x.session_id)} · ${esc(serverName(x.guild_id))}</span>`,
+          `${wann(x.updated_at)}${offeneSitzung(x)
+            ? `<button class="btn sm" data-beenden="${esc(x.session_id)}">Beenden</button>` : ''}`)).join('')
+          || leer(w.sitzungen === 'alle' ? 'Der Bot hat noch keine Sitzung gespeichert.'
+            : 'Gerade läuft kein Kampf und keine Mission.', '😴')}
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Threads</h2>
+        <p class="muted">${darfDiscord ? 'Abhaken ändert nur diese Liste. Löschen entfernt den Thread auch in Discord.'
+          : 'Abhaken ändert nur diese Liste. In Discord löschen geht nur aus dem Heimnetz.'}</p>
+        <div class="spacer"></div>
+        ${umschalter('threads', w.threads, [['offen', 'Offen', d.zahlen.threads_offen], ['alle', 'Alle']])}</div>
+      <div class="rollbar" id="bThreads">
+        ${threads.map((x) => zeile(`<strong>${esc(artText(x.kind))}</strong> ${statusTag(x.status)}
+          <span class="muted">${esc(serverName(x.guild_id))}</span>
+          ${x.status === 'deleted' ? '' : `<a class="link" target="_blank" rel="noopener"
+            href="https://discord.com/channels/${esc(x.guild_id)}/${esc(x.thread_id)}">In Discord öffnen</a>`}`,
+          `${wann(x.updated_at)}${offenerThread(x) ? `
+            <button class="btn sm" data-abhaken="${esc(x.thread_id)}">Abhaken</button>
+            ${darfDiscord ? `<button class="btn sm danger" data-thread="${esc(x.thread_id)}">Löschen</button>` : ''}` : ''}`)).join('')
+          || leer(w.threads === 'alle' ? 'Der Bot hat noch keinen Thread angelegt.' : 'Kein Thread ist offen.', '🧵')}
+      </div>
+    </div>
+
+    <div class="grid cols-2">
+      <div class="panel">
+        <div class="panel-head"><h3>Wartet auf Antwort</h3>
+          <p class="muted">Herausforderungen und Einladungen, auf die noch niemand reagiert hat.</p></div>
+        <div class="rollbar" id="bAnfragen">${anfragen.map((a) => zeile(a.text, wann(a.am))).join('')
+          || leer('Nichts wartet.', '✅')}</div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>Timer</h3>
+          <p class="muted">Wer zu lange nicht zieht, verliert den Kampf.</p></div>
+        <div class="rollbar" id="bTimer">${d.timer.map((t) => zeile(
+          `${person(t.active_player_id)} ist am Zug
+           <span class="muted">${esc(artText(t.kind))}, Runde ${num(t.round_number)}</span>`,
+          wann(t.last_action_at))).join('') || leer('Kein Timer läuft.', '⏱')}</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Handelsposten</h2>
+        <p class="muted">Karten, die Spieler zum Kauf anbieten. Gelöschte Angebote liegen
+          danach im Papierkorb.</p></div>
+      ${d.handelsposten.length ? `
+        <label class="field"><span>Suchen</span>
+          <input id="bHandelSuche" placeholder="Karte, Name oder Code" value="${esc(w.handel)}"></label>
+        <div class="rollbar" id="bHandel" style="margin-top:12px"></div>`
+        : leer('Niemand bietet gerade etwas an.', '🏪')}
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Aufräumen</h2>
+        <p class="muted">Entfernt Beendetes und alles, was sich seit 24 Stunden nicht mehr gerührt hat.
+          Es liegt danach im Papierkorb (Bot-Steuerung) und lässt sich zurückholen.</p></div>
+      <div class="umschalter">
+        ${aufraeumen.map(([was, name]) => `<button class="btn" data-aufraeumen="${was}"
+          ${d.aufraeumbar[was] ? '' : 'disabled'}>${d.aufraeumbar[was]
+            ? `${num(d.aufraeumbar[was])} ${name} aufräumen` : `${name}: nichts zu tun`}</button>`).join('')}
+      </div>
+    </div>`;
+
+  const neu = () => zeichne('betrieb', { leise: true });
+  ['sitzungen', 'threads'].forEach((art) => $$(`[data-${art}]`, ziel).forEach((b) =>
+    b.addEventListener('click', () => { w[art] = b.dataset[art]; neu(); })));
+
+  $$('[data-beenden]', ziel).forEach((b) => b.addEventListener('click', async () => {
+    const ok = await bestaetige({
+      titel: 'Sitzung beenden?',
+      vorschau: `<p>Der Bot stellt Nr. ${esc(b.dataset.beenden)} nach seinem nächsten Neustart nicht
+        mehr wieder her. Ein Kampf, der gerade in Discord läuft, geht dort bis zum Ende weiter.</p>`,
+      knopfText: 'Ja, beenden',
+    });
+    if (!ok) return;
+    try {
+      await api('/api/betrieb/sitzung/beenden', { json: { session_id: b.dataset.beenden } });
+      toast('Sitzung beendet.', 'ok');
+    } catch (e) { fehler(e); }
+    neu();
+  }));
+
+  $$('[data-abhaken]', ziel).forEach((b) => b.addEventListener('click', () => gesperrt(b, async () => {
+    try {
+      await api('/api/betrieb/thread/abhaken', { json: { thread_id: b.dataset.abhaken } });
+      toast('Abgehakt. In Discord steht der Thread noch.', 'ok');
+    } catch (e) { fehler(e); }
+    neu();
+  })));
+
+  $$('[data-thread]', ziel).forEach((b) => b.addEventListener('click', async () => {
+    const ok = await bestaetige({
+      titel: 'Thread in Discord löschen?',
+      warnung: 'Der Thread verschwindet mit allen Nachrichten. Das lässt sich nicht zurücknehmen.',
+      knopfText: 'Ja, in Discord löschen',
+    });
+    if (!ok) return;
+    try {
+      const a = await api('/api/betrieb/thread/loeschen', { json: { thread_id: b.dataset.thread } });
+      toast(a.schon_weg ? 'Den Thread gab es in Discord schon nicht mehr. Er ist jetzt abgehakt.'
+        : 'Thread gelöscht.', 'ok');
+    } catch (e) { fehler(e); }
+    neu();
+  }));
+
+  $$('[data-aufraeumen]', ziel).forEach((b) => b.addEventListener('click', async () => {
+    const was = b.dataset.aufraeumen;
+    const name = Object.fromEntries(aufraeumen)[was];
+    const ok = await bestaetige({
+      titel: `${name} aufräumen?`,
+      vorschau: `<p>${anzahl(d.aufraeumbar[was], 'Eintrag kommt', 'Einträge kommen')} in den Papierkorb.</p>`,
+      knopfText: 'Ja, aufräumen',
+      gefahr: false,
+    });
+    if (!ok) return;
+    try {
+      const a = await api('/api/betrieb/aufraeumen', { json: { was } });
+      toast(`${anzahl(a.entfernt, 'Eintrag', 'Einträge')} aufgeräumt.`, 'ok', rueckgaengigAusPapierkorb(a, neu));
+    } catch (e) { fehler(e); }
+    neu();
+  }));
+
+  const zeichneHandel = () => {
+    const box = $('#bHandel', ziel);
+    if (!box) return;
+    const suche = w.handel.trim().toLowerCase();
+    const treffer = d.handelsposten.filter((h) => !suche
+      || `${h.card_name} ${h.code} ${h.seller_id} ${STATE.namen[h.seller_id] || ''}`.toLowerCase().includes(suche));
+    box.innerHTML = treffer.map((h) => zeile(`<strong>${esc(h.card_name)}</strong> für ${num(h.preis)}
+      <span class="muted">von</span> ${person(h.seller_id)} <span class="muted mono">${esc(h.code)}</span>`,
+      `${wann(h.timestamp)}<button class="btn sm danger" data-angebot="${esc(h.code)}">Löschen</button>`)).join('')
+      || leer('Kein Angebot passt zu dieser Suche.', '🔍');
+    ladeNamenNach(treffer.map((h) => h.seller_id));
+    $$('[data-angebot]', box).forEach((b) => b.addEventListener('click', async () => {
+      const angebot = d.handelsposten.find((h) => h.code === b.dataset.angebot);
+      const ok = await bestaetige({
+        titel: 'Angebot löschen?',
+        vorschau: `<p><strong>${esc(angebot.card_name)}</strong> für ${num(angebot.preis)} von
+          ${person(angebot.seller_id, { fest: true })} verschwindet aus dem Handelsposten.</p>`,
+        knopfText: 'Ja, löschen',
+      });
+      if (!ok) return;
+      try {
+        const a = await api('/api/betrieb/handelsposten/loeschen', { json: { code: angebot.code } });
+        toast('Angebot gelöscht.', 'ok', rueckgaengigAusPapierkorb(a, neu));
+      } catch (e) { fehler(e); }
+      neu();
+    }));
+  };
+  const suchfeld = $('#bHandelSuche', ziel);
+  if (suchfeld) suchfeld.addEventListener('input', () => { w.handel = suchfeld.value; zeichneHandel(); });
+  zeichneHandel();
+};
+
+/* „Rückgängig" für alles, was im Papierkorb gelandet ist. */
+function rueckgaengigAusPapierkorb(antwort, danach) {
+  if (!antwort.papierkorb_id) return null;
+  return {
+    label: 'Rückgängig',
+    run: async () => {
+      try {
+        await api(`/api/papierkorb/${antwort.papierkorb_id}/zurueckholen`, { method: 'POST' });
+        toast('Zurückgeholt.', 'ok');
+        danach();
+      } catch (e) { fehler(e); }
+    },
+  };
+}
+
+/* -------------------------------------------------------------- Protokolle */
+const LOG_STUFEN = {
+  fehler: ['Fehler', ['ERROR', 'CRITICAL'], 'bad'],
+  warnung: ['Warnungen', ['WARNING'], 'warn'],
+  info: ['Hinweise', ['INFO', 'DEBUG'], ''],
+};
+const LOG_TEXT = { CRITICAL: 'Schwerer Fehler', ERROR: 'Fehler', WARNING: 'Warnung', INFO: 'Hinweis', DEBUG: 'Technik' };
+
+RENDER.protokolle = async (ziel) => {
+  const w = STATE.protokoll;
+  const altes = (await api('/api/protokoll/dashboard?limit=100').catch(() => ({ eintraege: [] }))).eintraege;
+  const arten = [['bot', 'Bot'], ['website', 'Website'], ['waehrung', 'Infinitydust']];
+  if (altes.length) arten.push(['dashboard', 'Früheres Dashboard']);
+  if (!arten.some(([a]) => a === w.art)) w.art = 'bot';
+
+  // Beim stillen Auffrischen darf nichts zusammenzucken: erst laden, dann
+  // alles auf einmal austauschen.
+  const inhalt = await { bot: botProtokoll, website: websiteProtokoll, waehrung: dustProtokoll,
+                         dashboard: () => altesProtokoll(altes) }[w.art]();
+  ziel.innerHTML = `<div class="panel">
+    <div style="margin-bottom:18px">${umschalter('art', w.art, arten)}</div>
+    ${inhalt}</div>`;
+
+  $$('[data-art]', ziel).forEach((b) => b.addEventListener('click', () => {
+    w.art = b.dataset.art;
+    w.anzahl = 200;
+    zeichne('protokolle', { leise: true });
+  }));
+  $$('[data-stufe]', ziel).forEach((b) => b.addEventListener('click', () => {
+    w.stufe = b.dataset.stufe;
+    w.anzahl = 200;
+    zeichne('protokolle', { leise: true });
+  }));
+  const mehr = $('#logMehr', ziel);
+  if (mehr) mehr.addEventListener('click', () => { w.anzahl += 300; zeichne('protokolle', { leise: true }); });
+
+  const suche = $('#logSuche', ziel);
+  if (suche) {
+    let warten = null;
+    suche.addEventListener('input', () => {
+      w.suche = suche.value;
+      clearTimeout(warten);
+      // Nur die Liste austauschen, sonst verlöre das Feld beim Tippen den Cursor.
+      warten = setTimeout(async () => {
+        try {
+          const d = await ladeBotProtokoll();
+          if (suche.isConnected && suche.value === w.suche) $('#logListe', ziel).innerHTML = logListe(d);
+        } catch (e) { fehler(e); }
+      }, 250);
+    });
+  }
+};
+
+function ladeBotProtokoll() {
+  const w = STATE.protokoll;
+  const stufen = (LOG_STUFEN[w.stufe] || ['', []])[1].join(',');
+  return api(`/api/logs?limit=${w.anzahl}&level=${stufen}&search=${encodeURIComponent(w.suche.trim())}`);
+}
+
+async function botProtokoll() {
+  const w = STATE.protokoll;
+  const d = await ladeBotProtokoll();
+  if (!d.verfuegbar) {
+    return `<div class="notice warn"><strong>Die Protokolldatei des Bots ist hier nicht zu finden.</strong><br>
+      Gesucht wurde unter <span class="mono">${esc(d.pfad)}</span>. Liegt sie woanders, muss der Pfad
+      im Stack <span class="mono">kartenbot-web</span> stimmen.</div>`;
+  }
+  const summe = (stufen) => stufen.reduce((n, s) => n + (d.anzahl[s] || 0), 0);
+  const alle = Object.values(d.anzahl).reduce((a, b) => a + b, 0);
+  return `
+    <div class="panel-head"><h2>Meldungen des Bots</h2>
+      <p class="muted">Neueste zuerst. Die Datei ist ${bytes(d.groesse)} groß.</p></div>
+    <div class="form-row" style="align-items:end">
+      <label class="field"><span>Suchen</span>
+        <input id="logSuche" value="${esc(w.suche)}" placeholder="Text aus der Meldung"></label>
+      ${umschalter('stufe', w.stufe, [['', 'Alle', alle],
+        ...Object.entries(LOG_STUFEN).map(([k, [name, stufen]]) => [k, name, summe(stufen)])])}
+    </div>
+    <div id="logListe" style="margin-top:14px">${logListe(d)}</div>`;
+}
+
+function logListe(d) {
+  if (!d.zeilen.length) return leer('Keine Meldung passt dazu.', '🔍');
+  const art = Object.fromEntries(Object.values(LOG_STUFEN).flatMap(([, stufen, farbe]) => stufen.map((s) => [s, farbe])));
+  return d.zeilen.map((z) => {
+    const kern = `<span class="log-zeit">${z.epoch ? new Date(z.epoch * 1000).toLocaleString('de-DE',
+      { dateStyle: 'short', timeStyle: 'medium' }) : esc(z.zeit)}</span>
+      <span><span class="tag ${art[z.stufe] || ''}">${esc(LOG_TEXT[z.stufe] || z.stufe)}</span></span>
+      <span class="log-text">${esc(z.text)}</span>`;
+    return z.verlauf
+      ? `<details class="log-eintrag" data-merke="l${esc(z.zeit + z.text.slice(0, 40))}">
+          <summary><span class="log-zeile">${kern}</span></summary>
+          <div class="verlauf">${esc(z.verlauf)}</div></details>`
+      : `<div class="log-eintrag log-zeile">${kern}</div>`;
+  }).join('') + (d.treffer > d.zeilen.length
+    ? `<div class="form-actions"><button class="btn" id="logMehr">Ältere anzeigen
+        (noch ${num(d.treffer - d.zeilen.length)})</button></div>` : '');
+}
+
+/* Worauf sich ein Eintrag bezieht. Eine Nummer kann eine Person oder ein
+   Kanal sein - das verrät nur die Aktion. */
+function auditZiel(e) {
+  if (!e.target) return '';
+  if (!/^\d{15,}$/.test(e.target)) return esc(AUFRAEUM_TEXT[e.target] || e.target);
+  if (e.action.startsWith('kanal.')) return `#${esc(kanalName(e.target))}`;
+  return person(e.target);
+}
+const AUFRAEUM_TEXT = { sitzungen: 'Sitzungen', threads: 'Threads', timer: 'Timer' };
+
+async function websiteProtokoll() {
+  if (STATE.guildId && !Object.keys(STATE.kanaele).length) {
+    await api(`/api/discord/${STATE.guildId}/channels`).then((k) => merkeKanaele(k.kanaele || [])).catch(() => {});
+  }
+  const w = STATE.protokoll;
+  const d = await api(`/api/audit?limit=${Math.min(w.anzahl, 500)}`);
+  return `
+    <div class="panel-head"><h2>Protokoll der Website</h2>
+      <p class="muted">Jede Aktion, die hier ausgelöst wurde.</p>
+      <div class="spacer"></div>
+      <a class="btn sm" href="/api/bericht.csv?bereich=protokoll" download>Als CSV herunterladen</a></div>
+    ${d.eintraege.map((e) => zeile(`${e.ok ? '' : '<span class="tag bad">Fehler</span>'}
+      <strong>${esc(aktionText(e.action))}</strong> ${auditZiel(e)}
+      <span class="muted">${esc([e.detail, e.actor && `durch ${e.actor}`].filter(Boolean).join(' · '))}</span>`,
+      `<span class="muted">${zeitpunkt(e.created_at)}</span>`)).join('')
+      || leer('Noch keine Aktionen protokolliert.')}
+    ${d.eintraege.length >= w.anzahl && w.anzahl < 500
+      ? '<div class="form-actions"><button class="btn" id="logMehr">Ältere anzeigen</button></div>' : ''}`;
+}
+
+async function dustProtokoll() {
+  const d = await api('/api/protokoll/waehrung?limit=200');
+  return `
+    <div class="panel-head"><h2>Infinitydust von Hand gebucht</h2>
+      <p class="muted">Von dieser Website und von den Admins im Discord.</p></div>
+    ${d.eintraege.map((b) => zeile(dustText(b, person(b.target_id)), `<span class="muted">${zeitpunkt(b.created_at)}</span>`)).join('')
+      || leer('Noch hat niemand Infinitydust von Hand vergeben.')}`;
+}
+
+function altesProtokoll(eintraege) {
+  return `
+    <div class="panel-head"><h2>Aus dem früheren Dashboard</h2>
+      <p class="muted">Was dort geklickt wurde. Neues kommt hier nicht mehr dazu.</p></div>
+    ${eintraege.map((e) => zeile(`<strong>${esc(e.action)}</strong> ${/^\d{15,}$/.test(e.target || '')
+      ? person(e.target) : esc(e.target || '')} <span class="muted">${esc([e.amount && num(e.amount), e.detail]
+        .filter(Boolean).join(' · '))}</span>`,
+      `<span class="muted">${zeitpunkt(e.created_at)}</span>`)).join('')}`;
 }
 
 /* ----------------------------------------------------------- Einstellungen */
@@ -2781,6 +3628,8 @@ async function zeichneVersionen(wurzel) {
     box.innerHTML = `<div class="notice bad">${esc(e.message)}</div>`;
     return;
   }
+  // Nach dem Speichern bleibt aufgeklappt, woran gerade gearbeitet wurde.
+  const offene = $$('details[open][data-version]', box).map((el) => el.dataset.version);
   const aktivFuerAlle = Number(d.aktiv['*'] || 0);
   const stoff = d.lernstoff || { zuege: 0, kaempfe: 0, mitgeschrieben: 0 };
 
@@ -2838,17 +3687,17 @@ async function zeichneVersionen(wurzel) {
       <span>Welche Version gilt (für alle Server)</span>
       <select id="vAktiv">
         ${d.versionen.map((v) => `<option value="${v.id}" ${v.id === aktivFuerAlle ? 'selected' : ''}>
-          ${esc(v.name)}${v.fehlerquote ? ` — Fehlerquote ${v.fehlerquote}` : ''}</option>`).join('')}
+          ${esc(v.name)}${v.fehlerquote ? ` — Fehlerquote ${num(v.fehlerquote)}` : ''}</option>`).join('')}
       </select>
     </label>
 
     <div style="margin-top:18px">
       ${d.versionen.map((v) => `
-        <details class="info-row" data-version="${v.id}">
+        <details class="info-row" data-version="${v.id}" ${offene.includes(String(v.id)) ? 'open' : ''}>
           <summary><strong>${esc(v.name)}</strong>
             ${v.ist_standard ? '<span class="tag">fest eingebaut</span>' : ''}
             ${v.id === aktivFuerAlle ? '<span class="tag accent">gilt gerade</span>' : ''}
-            <span class="muted" style="margin-left:auto">Fehlerquote ${v.fehlerquote}</span></summary>
+            <span class="muted rechts">Fehlerquote ${num(v.fehlerquote)}</span></summary>
           <div class="why">
             <p>${esc(v.beschreibung || 'Keine Beschreibung.')}</p>
             ${v.ist_standard ? `<p class="hint">Diese Version lässt sich nicht ändern.
@@ -2857,7 +3706,7 @@ async function zeichneVersionen(wurzel) {
             : `<div class="form-row">
                 <label class="field"><span>Name</span>
                   <input data-v="name" value="${esc(v.name)}"></label>
-                <label class="field"><span>Fehlerquote (0 bis ${d.max_fehlerquote})</span>
+                <label class="field"><span>Fehlerquote (0 bis ${num(d.max_fehlerquote)})</span>
                   <input type="number" step="0.05" min="0" max="${d.max_fehlerquote}"
                          data-v="fehlerquote" value="${v.fehlerquote}"></label>
               </div>
@@ -2898,6 +3747,10 @@ async function zeichneVersionen(wurzel) {
   });
 
   $('#vAnlegen', box).addEventListener('click', async () => {
+    if (!$('#vNeuName', box).value.trim()) {
+      $('#vNeuName', box).focus();
+      return toast('Bitte gib der Version einen Namen.', 'bad');
+    }
     try {
       await api('/api/gegner-versionen', { json: {
         name: $('#vNeuName', box).value,
@@ -2925,7 +3778,8 @@ async function zeichneVersionen(wurzel) {
   }));
 
   $$('[data-kopieren]', box).forEach((b) => b.addEventListener('click', async () => {
-    const name = prompt('Wie soll die Kopie heißen?');
+    const name = await frageText({ titel: 'Version kopieren', beschriftung: 'Wie soll die Kopie heißen?',
+                                   knopfText: 'Kopieren' });
     if (!name) return;
     try {
       await api(`/api/gegner-versionen/${b.dataset.kopieren}/kopieren`, { json: { name } });
@@ -3033,16 +3887,17 @@ RENDER.einstellungen = async (ziel) => {
         </div>
       </div>`).join('')}
 
+    <div class="form-actions" id="setLeiste">
+      <button class="btn primary" id="setSpeichern">Einstellungen speichern</button>
+      <span class="muted" id="setHinweis"></span>
+    </div>
+
     <div class="panel" id="versionenPanel">
       <div class="panel-head"><h3>Gegner-Versionen</h3>
         <p class="muted">Wie schwer soll der Bot sein? Eine Version ist ein benannter
-          Satz Einstellungen. „Standard" ist fest eingebaut und spielt so gut er kann.</p>
+          Satz Einstellungen. „Standard“ ist fest eingebaut und spielt so gut er kann.</p>
       </div>
       <div id="versionenListe"></div>
-    </div>
-
-    <div class="form-actions">
-      <button class="btn primary" id="setSpeichern">Einstellungen speichern</button>
     </div>
 
     <div class="panel">
@@ -3052,7 +3907,13 @@ RENDER.einstellungen = async (ziel) => {
       <div class="form-actions"><button class="btn danger" id="ownerReset">Besitzer zurücksetzen</button></div>
     </div>`;
 
-  $('#setSpeichern', ziel).addEventListener('click', async () => {
+  // Sagen, dass noch etwas offen ist - sonst geht man weg und es ist weg.
+  const geaendert = () => { $('#setHinweis', ziel).textContent = 'Noch nicht gespeichert.'; };
+  $$('[data-key]', ziel).forEach((el) => {
+    el.addEventListener('input', geaendert);
+    el.addEventListener('change', geaendert);
+  });
+  $('#setSpeichern', ziel).addEventListener('click', (e) => gesperrt(e.currentTarget, async () => {
     const changes = {};
     $$('[data-key]', ziel).forEach((el) => {
       changes[el.dataset.key] = el.type === 'checkbox' ? (el.checked ? '1' : '0') : el.value;
@@ -3060,10 +3921,10 @@ RENDER.einstellungen = async (ziel) => {
     try {
       await api('/api/settings', { json: { changes } });
       toast('Gespeichert.', 'ok');
-      STATE.undoSekunden = parseInt(changes['ui.confirm_seconds'], 10) || 10;
-      wendeDesignAn(changes['ui.theme']);
-    } catch (e) { fehler(e); }
-  });
+      $('#setHinweis', ziel).textContent = '';
+      uebernimmAnzeige(changes);
+    } catch (err) { fehler(err); }
+  }));
 
   $('#kiModelle', ziel).addEventListener('click', async () => {
     const box = $('#kiOut', ziel);
@@ -3115,8 +3976,13 @@ RENDER.einstellungen = async (ziel) => {
       }
     } catch (e) { box.innerHTML = `<div class="notice bad">${esc(e.message)}</div>`; }
   };
-  $('#kiFinden', ziel).addEventListener('click', () => sucheModell('verstaendnis'));
-  $('#kiFindenKampf', ziel).addEventListener('click', () => sucheModell('kampf'));
+  // Beide schreiben in denselben Kasten - also immer nur eine Suche auf einmal.
+  const finder = [$('#kiFinden', ziel), $('#kiFindenKampf', ziel)];
+  finder.forEach((knopf, i) => knopf.addEventListener('click', async () => {
+    finder.forEach((b) => { b.disabled = true; });
+    await sucheModell(i ? 'kampf' : 'verstaendnis');
+    finder.forEach((b) => { b.disabled = false; });
+  }));
 
   zeichneVersionen(ziel);
 
@@ -3137,22 +4003,25 @@ RENDER.einstellungen = async (ziel) => {
 function feldHtml(f, modelle) {
   const gemeinsam = `data-key="${esc(f.key)}"`;
   let eingabe;
-  if (f.key === 'ollama.model' && modelle && modelle.length) {
+  if (f.type === 'bool') {
+    // Kästchen und Text gehören in eine Zeile, sonst hängt das Kästchen allein da.
+    return `<label class="field schalter"><input type="checkbox" ${gemeinsam} ${f.value === '1' ? 'checked' : ''}>
+      <span>${esc(f.label)}</span><span class="hint">${esc(f.help)}</span></label>`;
+  }
+  if (['ollama.model', 'ollama.model_kampf'].includes(f.key) && modelle && modelle.length) {
     // Auswahl statt Abtippen: die Namen kommen direkt von Ollama, damit hier
     // kein Modell landen kann, das gar nicht installiert ist.
     const bekannt = modelle.some((m) => m.name === f.value);
     eingabe = `<select ${gemeinsam}>
-      <option value="">— keines (KI-Auswertung aus) —</option>
+      <option value="">${f.key === 'ollama.model' ? '— keines (KI-Auswertung aus) —' : '— dasselbe wie für die Auswertung —'}</option>
       ${modelle.map((m) => `<option value="${esc(m.name)}" ${m.name === f.value ? 'selected' : ''}
         >${esc(m.name)}${m.parameter_size ? ` · ${esc(m.parameter_size)}` : ''}</option>`).join('')}
       ${f.value && !bekannt
         ? `<option value="${esc(f.value)}" selected>${esc(f.value)} (nicht installiert)</option>` : ''}
     </select>`;
-  } else if (f.type === 'bool') {
-    eingabe = `<input type="checkbox" ${gemeinsam} ${f.value === '1' ? 'checked' : ''}>`;
   } else if (f.type === 'choice') {
     eingabe = `<select ${gemeinsam}>${f.choices.map((c) =>
-      `<option value="${esc(c)}" ${c === f.value ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>`;
+      `<option value="${esc(c)}" ${c === f.value ? 'selected' : ''}>${esc((f.choice_labels || {})[c] || c)}</option>`).join('')}</select>`;
   } else if (f.type === 'textarea') {
     eingabe = `<textarea ${gemeinsam}>${esc(f.value)}</textarea>`;
   } else {
@@ -3165,7 +4034,7 @@ function feldHtml(f, modelle) {
 /* ------------------------------------------------------------ Globale Suche */
 function baueSuchEintraege() {
   const eintraege = Object.entries(TABS).map(([key, t]) => ({
-    titel: t.titel, unter: t.hinweis, icon: '📁', run: () => gehZu(key),
+    titel: t.titel, unter: t.hinweis, icon: '›', run: () => gehZu(key),
   }));
   eintraege.push(
     { titel: 'Karte geben', unter: 'Spieler → Geben und nehmen', icon: '🃏', run: () => gehZu('spieler') },
@@ -3174,6 +4043,13 @@ function baueSuchEintraege() {
     { titel: 'Rolle vergeben', unter: 'Rollen & Mitglieder', icon: '🛡', run: () => gehZu('rollen') },
     { titel: 'Rechte einer Person prüfen', unter: 'Rollen & Mitglieder', icon: '🔎', run: () => gehZu('rollen') },
     { titel: 'Verlauf auswerten', unter: 'Server-Analyse', icon: '🔬', run: () => gehZu('analyse') },
+    { titel: 'Papierkorb', unter: 'Bot-Steuerung', icon: '🗑', run: () => gehZu('steuerung') },
+    { titel: 'Handelsposten', unter: 'Live-Betrieb', icon: '🏪', run: () => gehZu('betrieb') },
+    { titel: 'Aufräumen', unter: 'Live-Betrieb', icon: '🧹', run: () => gehZu('betrieb') },
+    { titel: 'Fehlermeldungen des Bots', unter: 'Protokolle', icon: '⚠', run: () => {
+      STATE.protokoll = { ...STATE.protokoll, art: 'bot', stufe: 'fehler', suche: '' };
+      gehZu('protokolle');
+    } },
     { titel: 'Wartungsmodus umschalten', unter: 'Bot-Steuerung', icon: '🎛', run: () => gehZu('steuerung') },
     { titel: 'KI-Modell suchen', unter: 'Einstellungen → KI', icon: '🤖', run: () => gehZu('einstellungen') },
     { titel: 'Design wechseln', unter: 'Einstellungen → Darstellung', icon: '🌓', run: () => gehZu('einstellungen') },
@@ -3183,62 +4059,97 @@ function baueSuchEintraege() {
 
 let _sucheAuswahl = 0;
 let _sucheTreffer = [];
+let _sucheLauf = 0;         // nur die Antwort auf die letzte Eingabe zählt
 
 function oeffneSuche() {
-  const p = $('#palette');
-  p.hidden = false;
+  if (!$('#modal').hidden) return;      // hinter einem offenen Fenster stört sie nur
+  schliesseMenue();
+  $('#palette').hidden = false;
+  sperreRollen();
   $('#paletteInput').value = '';
   sucheAktualisieren('');
   $('#paletteInput').focus();
 }
-function schliesseSuche() { $('#palette').hidden = true; }
+function schliesseSuche() {
+  _sucheLauf += 1;
+  $('#palette').hidden = true;
+  sperreRollen();
+}
 
-function sucheAktualisieren(text) {
-  const alle = baueSuchEintraege();
+async function sucheAktualisieren(text) {
+  const meine = ++_sucheLauf;
   const suche = text.trim().toLowerCase();
-  _sucheTreffer = suche
-    ? alle.filter((e) => `${e.titel} ${e.unter}`.toLowerCase().includes(suche))
-    : alle;
-  _sucheAuswahl = 0;
-  zeichneSuche();
+  const alle = baueSuchEintraege();
+  const bereiche = suche
+    ? alle.filter((e) => `${e.titel} ${e.unter}`.toLowerCase().includes(suche)) : alle;
+  // Was im Titel vorkommt, ist eher gemeint als ein Treffer in der Erklärung.
+  if (suche) {
+    const imTitel = (e) => (e.titel.toLowerCase().includes(suche) ? 0 : 1);
+    bereiche.sort((a, b) => imTitel(a) - imTitel(b));
+  }
 
   // Ist die Eingabe eine Discord-ID? Dann direkt anbieten.
   if (/^\d{15,22}$/.test(suche)) {
-    _sucheTreffer = [{
-      titel: `Spieler ${suche} anzeigen`, unter: 'Direkt nachschlagen', icon: '👤',
-      run: () => { gehZu('spieler'); setTimeout(() => {
-        const feld = $('.tab[data-tab="spieler"] #spSuche');
-        if (feld) { feld.value = suche; $('.tab[data-tab="spieler"] #spGo').click(); }
-      }, 250); },
-    }, ..._sucheTreffer];
-    zeichneSuche();
+    bereiche.unshift({ titel: `Spieler ${suche}`, unter: 'Alles zu dieser Person', icon: '👤',
+                       run: () => oeffneSpieler(suche) });
   }
+  _sucheTreffer = bereiche;
+  _sucheAuswahl = 0;
+  zeichneSuche(suche.length > 1);
+  if (suche.length < 2) return;
+
+  // Kurz warten, damit nicht jeder Buchstabe eine Anfrage auslöst.
+  await new Promise((weiter) => { setTimeout(weiter, 180); });
+  if (meine !== _sucheLauf) return;
+  const [leute, karten] = await Promise.all([
+    /^\d+$/.test(suche) ? [] : api(`/api/names/search?q=${encodeURIComponent(suche)}`)
+      .then((d) => d.treffer).catch(() => []),
+    ladeKarten().catch(() => []),
+  ]);
+  if (meine !== _sucheLauf) return;
+  _sucheTreffer = [
+    ...bereiche,
+    ...leute.slice(0, 6).map((t) => ({ titel: t.name, unter: 'Spieler', icon: '👤',
+      run: () => { STATE.namen[t.id] = STATE.namen[t.id] || t.name; oeffneSpieler(t.id); } })),
+    ...karten.filter((k) => k.name.toLowerCase().includes(suche)).slice(0, 6).map((k) => ({
+      titel: k.name, unter: `Karte · ${k.seltenheit || '?'}`, icon: '🃏',
+      run: () => { STATE.kartenBereich = 'helden'; STATE.offeneKarte = k.name; STATE.kartenHoehe = 0; gehZu('karten'); } })),
+  ];
+  zeichneSuche();
 }
 
-function zeichneSuche() {
+function zeichneSuche(sucht = false) {
   const box = $('#paletteResults');
   box.innerHTML = _sucheTreffer.length ? _sucheTreffer.map((e, i) => `
     <div class="palette-item ${i === _sucheAuswahl ? 'sel' : ''}" data-i="${i}">
       <span aria-hidden="true">${e.icon}</span>
       <span class="pi-main"><span class="pi-title">${esc(e.titel)}</span>
         <span class="pi-sub">${esc(e.unter)}</span></span></div>`).join('')
-    : `<p class="muted" style="padding:16px">Nichts gefunden.</p>`;
+    : `<p class="muted" style="padding:16px">${sucht ? 'Sucht …' : 'Nichts gefunden.'}</p>`;
   $$('.palette-item', box).forEach((el) => el.addEventListener('click', () => {
     schliesseSuche();
     _sucheTreffer[Number(el.dataset.i)].run();
   }));
+  // Mit den Pfeiltasten über den Rand hinaus: die Liste rollt mit.
+  const gewaehlt = $('.palette-item.sel', box);
+  if (gewaehlt) gewaehlt.scrollIntoView({ block: 'nearest' });
 }
 
 /* ---------------------------------------------------------------- Design */
 function wendeDesignAn(theme) {
   const wert = theme || localStorage.getItem('kbweb.theme') || 'dark';
   localStorage.setItem('kbweb.theme', wert);
-  if (wert === 'auto') {
-    const hell = window.matchMedia('(prefers-color-scheme: light)').matches;
-    document.documentElement.dataset.theme = hell ? 'light' : 'dark';
-  } else {
-    document.documentElement.dataset.theme = wert;
-  }
+  const hell = wert === 'auto'
+    ? window.matchMedia('(prefers-color-scheme: light)').matches : wert === 'light';
+  document.documentElement.dataset.theme = hell ? 'light' : 'dark';
+  // Die Leiste über der Seite auf dem Handy soll dieselbe Farbe haben.
+  $('meta[name="theme-color"]').content = hell ? '#f5f7fc' : '#0a0e17';
+}
+
+/* Einstellungen, die diese Oberfläche selbst betreffen. */
+function uebernimmAnzeige(werte) {
+  STATE.undoSekunden = parseInt(werte['ui.confirm_seconds'], 10) || 10;
+  wendeDesignAn(werte['ui.theme']);
 }
 
 /* ----------------------------------------------------------------- Start */
@@ -3272,6 +4183,9 @@ async function aktualisiereKopf() {
     pill.lastElementChild.textContent = d.online ? 'Bot läuft' : 'Bot offline';
   } catch (_) { /* Kopfzeile ist Beiwerk — Fehler hier nicht melden */ }
   if (STATE.auth) {
+    $('#tierState').title = STATE.auth.may_critical
+      ? 'Du bist im Heimnetz. Alles ist erlaubt.'
+      : 'Von unterwegs sind Eingriffe in Discord gesperrt. Im Heimnetz geht alles.';
     $('#tierState').textContent = STATE.auth.tier_label +
       (STATE.auth.may_critical ? '' : ' · eingeschränkt');
   }
@@ -3282,11 +4196,36 @@ async function starte() {
   $('#app').hidden = false;
   zeigeVersion();
   STATE.auth = await api('/api/auth/status');
-  await ladeServer();
+  await Promise.all([
+    ladeServer(),
+    // Was in den Einstellungen steht, gilt ab dem ersten Bild - auch auf einem
+    // Gerät, auf dem noch nie gespeichert wurde.
+    api('/api/settings').then((d) => uebernimmAnzeige(Object.fromEntries(
+      d.einstellungen.map((e) => [e.key, e.value])))).catch(() => {}),
+  ]);
   aktualisiereKopf();
+  pruefeUpdate();
   const ausHash = (location.hash.match(/^#\/(\w+)/) || [])[1];
   gehZu(ausHash && TABS[ausHash] ? ausHash : 'uebersicht');
-  setInterval(aktualisiereKopf, 30000);
+  // Nach einer erneuten Anmeldung laufen die Uhren schon.
+  if (!_uhren) {
+    _uhren = [setInterval(aktualisiereKopf, 30000), setInterval(frischeAuf, 30000)];
+  }
+}
+let _uhren = null;
+
+/* Gibt es auf GitHub eine neuere Version? Das Backend fragt nach, nicht der
+   Browser - und nur alle paar Stunden. */
+async function pruefeUpdate() {
+  try {
+    const d = await api('/api/update-check');
+    const feld = $('#updateState');
+    feld.hidden = !d.neu;
+    if (!d.neu) return;
+    feld.textContent = `Version ${d.neueste} ist da`;
+    feld.title = 'In Portainer: kartenbot-web → Update the stack. '
+      + 'Danach web/static als ZIP in WebHafen hochladen.';
+  } catch { /* Ein Update-Hinweis ist Beiwerk. */ }
 }
 
 /* Ist a aelter als b? Zahlenweise, damit 1.10 nicht vor 1.9 landet. */
@@ -3317,6 +4256,7 @@ async function zeigeVersion() {
     }
     feld.textContent = `Oberfläche v${OBERFLAECHE_VERSION} · Backend v${backend}`;
     feld.classList.add('version-ungleich');
+    $$('.version-warnung').forEach((el) => el.remove());
     const balken = document.createElement('div');
     balken.className = 'version-warnung';
     balken.innerHTML = `<strong>Die drei Teile passen nicht zusammen.</strong>
@@ -3334,9 +4274,46 @@ async function zeigeVersion() {
 
 function bindeGlobales() {
   $$('.nav-item').forEach((b) => b.addEventListener('click', () => gehZu(b.dataset.tab)));
-  $('#refresh').addEventListener('click', () => { _kartenCache = null; zeichne(STATE.tab); });
-  $('#menuOpen').addEventListener('click', () => $('#sidebar').classList.add('open'));
-  $('#menuClose').addEventListener('click', () => $('#sidebar').classList.remove('open'));
+  $('#refresh').addEventListener('click', () => {
+    _kartenCache = null;
+    _schurkenCache = null;
+    zeichne(STATE.tab, { leise: true });
+  });
+  $('#menuOpen').addEventListener('click', () => {
+    $('#sidebar').classList.add('open');
+    sperreRollen();
+  });
+  $('#menuClose').addEventListener('click', schliesseMenue);
+  $('#sidebarBack').addEventListener('click', schliesseMenue);
+  // Namen sind überall anklickbar - auch die, die erst später gezeichnet werden.
+  document.addEventListener('click', (e) => {
+    const wer = e.target.closest('[data-spieler]');
+    if (wer) oeffneSpieler(wer.dataset.person);
+  });
+  // Danebentippen schließt eine offene Vorschlagsliste.
+  document.addEventListener('pointerdown', (e) => {
+    $$('.pfeld-liste:not([hidden])').forEach((liste) => {
+      const feld = liste.closest('.pfeld');
+      if (feld.contains(e.target)) return;
+      liste.hidden = true;
+      $('.pfeld-eingabe', feld).setAttribute('aria-expanded', 'false');
+    });
+  });
+  // Ein Bild, das nicht lädt, hinterlässt sonst ein kaputtes Symbol. Dann
+  // lieber dasselbe Zeichen wie bei Karten ganz ohne Bild. Der Fehler steigt
+  // nicht auf, deshalb wird er schon auf dem Hinweg abgefangen.
+  document.addEventListener('error', (e) => {
+    const bild = e.target;
+    if (!(bild instanceof HTMLImageElement)) return;
+    // Die Vorschaubilder nur ausblenden: In demselben Bild steht gleich
+    // vielleicht eine andere Adresse, etwa beim Tippen oder beim Umschalten.
+    if (bild.matches('.design-mini, .dv-bild')) { bild.hidden = true; return; }
+    const ersatz = document.createElement('div');
+    ersatz.className = bild.closest('.kachel') ? 'kachel-ohne-bild' : 'karte-bild karte-ohne-bild';
+    ersatz.textContent = '🃏';
+    bild.replaceWith(ersatz);
+  }, true);
+  window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => wendeDesignAn());
   $('#searchTrigger').addEventListener('click', oeffneSuche);
   $('#guildSelect').addEventListener('change', (e) => {
     STATE.guildId = e.target.value;
@@ -3345,7 +4322,7 @@ function bindeGlobales() {
   });
 
   $$('[data-close]').forEach((el) => el.addEventListener('click', () => {
-    schliesseDialog(); schliesseSuche();
+    if (el.closest('#modal')) schliesseDialog(); else schliesseSuche();
   }));
 
   $('#paletteInput').addEventListener('input', (e) => sucheAktualisieren(e.target.value));
@@ -3356,7 +4333,18 @@ function bindeGlobales() {
       $('#palette').hidden ? oeffneSuche() : schliesseSuche();
       return;
     }
-    if (e.key === 'Escape') { schliesseSuche(); schliesseDialog(); return; }
+    if (e.key === 'Escape') {
+      // Immer nur das Oberste schließen.
+      if (!$('#modal').hidden) schliesseDialog();
+      else if (!$('#palette').hidden) schliesseSuche();
+      else schliesseMenue();
+      return;
+    }
+    if (e.key === 'Tab') {
+      if (!$('#modal').hidden) halteFokus(e, $('.modal-box'));
+      else if (!$('#palette').hidden) halteFokus(e, $('.palette-box'));
+      return;
+    }
     if ($('#palette').hidden) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();

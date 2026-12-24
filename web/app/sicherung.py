@@ -57,8 +57,8 @@ def lege_ab(*, art: str, titel: str, daten: list[dict], betrifft: str = "",
             actor: str = "", con: sqlite3.Connection | None = None) -> int | None:
     """Etwas in den Papierkorb legen. Gibt die Nummer zurück, unter der es liegt.
 
-    Wer danach löscht, übergibt seine Verbindung: Dann gelten Sichern und
-    Löschen nur gemeinsam.
+    Mit ``con`` geschieht das in der laufenden Buchung des Aufrufers: Entweder
+    ist beides passiert, Ablegen und Löschen, oder keines von beiden.
     """
     if not daten:
         return None

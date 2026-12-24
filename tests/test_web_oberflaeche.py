@@ -38,7 +38,8 @@ class Text { constructor(t) { this.text = t; } get textContent() { return this.t
 class Element {
   constructor(tag) {
     this.tag = tag; this.attr = {}; this.dataset = {}; this.children = []; this.parent = null;
-    this.hoerer = {}; this.style = {}; this.hidden = false; this.checked = false; this.disabled = false;
+    this.hoerer = {}; this.faenger = {}; this.style = {}; this.scrollTop = 0;
+    this.hidden = false; this.checked = false; this.disabled = false; this.open = false;
     this.className = '';
     const el = this;
     this.classList = {
@@ -53,7 +54,8 @@ class Element {
     if (n === 'class') this.className = w;
     else if (n === 'id') this.id = w;
     else if (n === 'value') this._wert = w;
-    else if (['hidden', 'checked', 'disabled', 'selected'].includes(n)) this[n] = true;
+    else if (n === 'src') this.src = w;
+    else if (['hidden', 'checked', 'disabled', 'selected', 'open'].includes(n)) this[n] = true;
     else if (n.startsWith('data-')) this.dataset[kamel(n.slice(5))] = String(w);
   }
   // Wie im Browser: Ohne gewaehlten Eintrag gilt der erste einer Auswahl.
@@ -68,28 +70,53 @@ class Element {
   }
   set value(w) { this._wert = String(w); }
   get textContent() { return this.children.map((c) => c.textContent).join(''); }
-  set textContent(t) { this.children = [new Text(String(t))]; }
+  set textContent(t) { this.leere(); this.children = [new Text(String(t))]; }
   get innerHTML() { return this._html || ''; }
-  set innerHTML(h) { this._html = h; this.children = []; lies(h, this); }
+  set innerHTML(h) { this._html = h; this.leere(); lies(h, this); }
+  leere() { this.children.forEach((c) => { c.parent = null; }); this.children = []; }
+  get isConnected() { return seite.contains(this); }
+  contains(el) { for (let p = el; p; p = p.parent) if (p === this) return true; return false; }
   get lastElementChild() { return this.children.filter((c) => c instanceof Element).pop(); }
   appendChild(k) { k.parent = this; this.children.push(k); return k; }
   prepend(k) { k.parent = this; this.children.unshift(k); }
-  remove() { if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); }
-  addEventListener(t, f) { (this.hoerer[t] = this.hoerer[t] || []).push(f); }
+  remove() {
+    if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this);
+    this.parent = null;
+  }
+  replaceWith(neu) {
+    this.parent.children = this.parent.children.map((c) => (c === this ? neu : c));
+    neu.parent = this.parent; this.parent = null;
+  }
+  // Mit fang=true wie im Browser: Das Ereignis kommt auf dem Hinweg vorbei,
+  // auch wenn es nicht aufsteigt (so meldet sich ein Bild, das nicht laedt).
+  addEventListener(t, f, fang) {
+    const wo = fang ? this.faenger : this.hoerer;
+    (wo[t] = wo[t] || []).push(f);
+  }
   dispatchEvent(e) {
-    e.target = e.target || this;
+    if (!e.target) {
+      e.target = this;
+      const weg = [];
+      for (let p = this; p; p = p.parent) weg.unshift(p);
+      weg.forEach((p) => (p.faenger[e.type] || []).forEach((f) => f.call(p, e)));
+    }
+    e.currentTarget = this;
     (this.hoerer[e.type] || []).forEach((f) => f.call(this, e));
     if (e.bubbles && this.parent) this.parent.dispatchEvent(e);
+    e.currentTarget = null;
     return true;
   }
   click() { this.dispatchEvent(new Ereignis('click', { bubbles: true })); }
-  focus() {}
+  focus() { seite.activeElement = this; }
   scrollIntoView() {}
+  matches(sel) { return sel.split(',').some((s) => this.passt(s.trim())); }
   alle() { return this.children.flatMap((c) => (c instanceof Element ? [c, ...c.alle()] : [])); }
   passt(einfach) {
-    const rest = einfach.replace(/\[([\w-]+)(?:="([^"]*)")?\]|:checked|[#.]?[\w-]+/g, (teil, n, w) => {
+    const rest = einfach.replace(/:not\((.*?)\)|\[([\w-]+)(?:="([^"]*)")?\]|:checked|[#.]?[\w-]+/g, (teil, nicht, n, w) => {
       let ok;
-      if (n) ok = n in this.attr && (w === undefined || this.attr[n] === w);
+      if (nicht) ok = !this.passt(nicht);
+      else if (n === 'hidden' || n === 'open') ok = this[n];
+      else if (n) ok = n in this.attr && (w === undefined || this.attr[n] === w);
       else if (teil === ':checked') ok = this.checked;
       else if (teil[0] === '#') ok = this.id === teil.slice(1);
       else if (teil[0] === '.') ok = this.classList.contains(teil.slice(1));
@@ -111,6 +138,9 @@ class Element {
   closest(sel) { for (let p = this; p; p = p.parent) if (p.passt(sel)) return p; return null; }
 }
 
+class Bild extends Element {}
+const neuesElement = (tag) => (tag === 'img' ? new Bild(tag) : new Element(tag));
+
 function lies(html, wurzel) {
   let hier = wurzel;
   const re = /<!--[\s\S]*?-->|<\/([\w-]+)>|<([\w-]+)((?:\s+[\w-]+(?:\s*=\s*(?:"[^"]*"|[^\s">]+))?)*)\s*\/?>|[^<]+|</g;
@@ -119,7 +149,7 @@ function lies(html, wurzel) {
     if (zu) {
       for (let p = hier; p !== wurzel; p = p.parent) if (p.tag === zu) { hier = p.parent; break; }
     } else if (auf) {
-      const el = hier.appendChild(new Element(auf));
+      const el = hier.appendChild(neuesElement(auf));
       for (const [, n, a, b] of attribute.matchAll(/([\w-]+)(?:\s*=\s*(?:"([^"]*)"|([^\s">]+)))?/g)) {
         el.setAttribute(n, entwerte(a ?? b ?? ''));
       }
@@ -129,13 +159,14 @@ function lies(html, wurzel) {
 }
 
 const seite = new Element('html');
+seite.activeElement = seite;
 seite.innerHTML = fs.readFileSync(path.join(STATIC, 'index.html'), 'utf8');
 seite.documentElement = seite;
 seite.body = seite;
-seite.createElement = (t) => new Element(t);
+seite.createElement = neuesElement;
 
-// Zeitgeber laufen nur, wenn der Test sie laufen laesst.
-const uhr = { nr: 0, einmal: new Map(), immer: new Map() };
+// Die Zeit steht still. Sie vergeht nur, wenn der Test es mit vergeht() sagt.
+const uhr = { nr: 0, jetzt: 0, wartend: new Map() };
 const antworten = {};       // 'pfad' -> Wert oder Funktion(koerper) -> Wert
 const anfragen = [];
 class Fehler { constructor(status, daten) { this.status = status; this.daten = daten; } }
@@ -145,11 +176,11 @@ const welt = {
   document: seite, console, Event: Ereignis, URL,
   localStorage: { getItem: (k) => speicher[k] ?? null, setItem: (k, v) => { speicher[k] = v; } },
   location: { hash: '', reload() {} },
-  addEventListener() {}, matchMedia: () => ({ matches: false }),
-  setTimeout: (f) => { uhr.einmal.set(++uhr.nr, f); return uhr.nr; },
-  clearTimeout: (n) => uhr.einmal.delete(n),
-  setInterval: (f) => { uhr.immer.set(++uhr.nr, f); return uhr.nr; },
-  clearInterval: (n) => uhr.immer.delete(n),
+  addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }),
+  scrollTo() {}, scrollY: 0, getSelection: () => '', HTMLImageElement: Bild,
+  setTimeout: (f, ms = 0) => { uhr.wartend.set(++uhr.nr, { f, am: uhr.jetzt + ms }); return uhr.nr; },
+  clearTimeout: (n) => uhr.wartend.delete(n),
+  setInterval: () => { throw new Error('setInterval kennt die Nachbildung nicht'); },
   fetch: async (adresse, o = {}) => {
     const pfad = adresse.split('?')[0];
     const json = o.body ? JSON.parse(o.body) : null;
@@ -175,10 +206,19 @@ const knopf = async (wo, text) => {
   if (!b) throw new Error(`Knopf fehlt: ${text}`);
   b.click(); await ruhe();
 };
-const wartezeitVorbei = async () => {
-  const f = [...uhr.einmal.values()]; uhr.einmal.clear(); f.forEach((x) => x()); await ruhe();
+const vergeht = async (ms) => {
+  const ende = uhr.jetzt + ms;
+  for (;;) {
+    const [nr, t] = [...uhr.wartend].filter(([, x]) => x.am <= ende).sort((a, b) => a[1].am - b[1].am)[0] || [];
+    if (!t) break;
+    uhr.wartend.delete(nr);
+    uhr.jetzt = t.am;
+    t.f(); await ruhe();
+  }
+  uhr.jetzt = ende;
 };
-const takt = async () => { [...uhr.immer.values()].forEach((x) => x()); await ruhe(); };
+const wartezeitVorbei = () => vergeht(200);     // so lange wartet die Namenssuche auf den naechsten Buchstaben
+const takt = () => vergeht(2500);               // so oft fragt die Seite nach einem laufenden Auftrag
 const meldungen = () => $$('.toast .t-main').map((x) => x.textContent);
 const zeige = async (tab) => { js(`STATE.tab = '${tab}'`); await js(`zeichne('${tab}')`); await ruhe(); };
 const gesendet = (teil) => anfragen.filter((a) => a.json && a.pfad.startsWith(teil));
@@ -382,13 +422,14 @@ KARTENEDITOR = r"""
     antworten['/api/cards'] = { karten: [{ name: 'Thor', seltenheit: 'epic', hp: 100, varianten: [],
       angriffe: farben.map((f, i) => ({ name: `A${i}`, schaden: 5, knopf: f, standard: i === 0, wirkungen: [] })) }] };
     antworten['/api/karten/aenderungen'] = { aenderungen: {} };
-    antworten['/api/jobs'] = { laufend: [] };
+    antworten['/api/jobs'] = { laufend };
     antworten['/api/karten/Thor/testlaeufe'] = () => ({ laeufe });
     antworten['/api/karten/aendern'] = { ok: true };
     js("STATE.offeneKarte = 'Thor'");
     await zeige('karten');
   };
   let laeufe = [];
+  let laufend = [];
 """
 
 
@@ -440,23 +481,41 @@ class KnopffarbenTest(OberflaecheTest):
 
 
 class TestlaufTest(OberflaecheTest):
+    # Beim Oeffnen der Karte laeuft schon ein Testlauf, die Seite verfolgt ihn von selbst.
+    LAEUFT_SCHON = KARTENEDITOR + r"""
+      laufend = [{ id: 7, status: 'running', kind: 'cards.testlauf', kind_label: 'Testlauf', payload: { karte: 'Thor' } }];
+      antworten['/api/jobs/7'] = laufend[0];
+      js("letzterBrauchbarerLauf = (l) => l[0]");
+      await oeffneKarte(['red']);
+      const fertig = () => {
+        laeufe = [{ id: 3, status: 'failed', error: 'neues Ergebnis', ergebnis: null }];
+        antworten['/api/jobs/7'] = { ...laufend[0], status: 'done' };
+      };
+    """
+
     def test_fertiger_testlauf_laesst_eingaben_stehen(self):
-        d = self.fuehre_aus(KARTENEDITOR + r"""
-          await oeffneKarte(['red']);
-          const hp = () => $('[data-feld="hp"]').value;
-          antworten['/api/jobs/7'] = { id: 7, status: 'running', kind: 'cards.testlauf', payload: { karte: 'Thor' } };
-          js("beobachteAuftrag(7, $('#tlStatus'))");
-          await ruhe();
+        d = self.fuehre_aus(self.LAEUFT_SCHON + r"""
           $('[data-feld="hp"]').value = '777';
           $('[data-a="damage"]').value = '42';
-          laeufe = [{ id: 3, status: 'failed', error: 'neues Ergebnis', ergebnis: null }];
-          antworten['/api/jobs/7'] = { ...antworten['/api/jobs/7'], status: 'done' };
-          js("letzterBrauchbarerLauf = (l) => l[0]");
+          fertig();
           await takt();
-          ergebnis({ hp: hp(), schaden: $('[data-a="damage"]').value,
+          ergebnis({ hp: $('[data-feld="hp"]').value, schaden: $('[data-a="damage"]').value,
             ergebnis: $('#tlErgebnis').textContent.includes('neues Ergebnis') });
         """)
         self.assertEqual(d, {"hp": "777", "schaden": "42", "ergebnis": True})
+
+    def test_ergebnis_kommt_erst_an_wenn_die_karte_schon_zu_ist(self):
+        d = self.fuehre_aus(self.LAEUFT_SCHON + r"""
+          fertig();
+          let antworte;
+          antworten['/api/karten/Thor/testlaeufe'] = () => new Promise((r) => { antworte = r; });
+          await takt();
+          await klick('#kZurueck');
+          antworte({ laeufe });
+          await ruhe();
+          ergebnis({ liste: Boolean($('#kListe')), meldungen: meldungen() });
+        """)
+        self.assertEqual(d, {"liste": True, "meldungen": ["Testlauf: fertig."]})
 
     def test_lauf_einer_anderen_karte_aendert_nichts(self):
         d = self.fuehre_aus(KARTENEDITOR + r"""
@@ -464,7 +523,7 @@ class TestlaufTest(OberflaecheTest):
           $('[data-feld="hp"]').value = '777';
           antworten['/api/jobs/7'] = { id: 7, status: 'done', kind: 'cards.testlauf', payload: { karte: 'Hulk' } };
           anfragen.length = 0;
-          js("beobachteAuftrag(7, $('#tlStatus'))");
+          js("beobachteAuftrag(7, $('#tlStatus'), () => ladeTestlauf('Hulk'))");
           await ruhe();
           ergebnis({ hp: $('[data-feld="hp"]').value, anfragen: anfragen.map((a) => a.pfad) });
         """)
@@ -484,6 +543,53 @@ class TestlaufTest(OberflaecheTest):
         self.assertEqual(d, {"hp": "777", "text": True})
 
 
+class BilderTest(OberflaecheTest):
+    """Bilder, die nicht laden. In den Vorschauen kann gleich eine andere Adresse stehen."""
+
+    KARTE = r"""
+      antworten['/api/cards'] = { karten: [{ name: 'Thor', seltenheit: 'epic', hp: 100, varianten: [],
+        angriffe: [], bild: 'https://i.imgur.com/1.png', bild_2: 'https://i.imgur.com/2.png' }] };
+      antworten['/api/karten/aenderungen'] = { aenderungen: {} };
+      antworten['/api/jobs'] = { laufend: [] };
+      antworten['/api/karten/Thor/testlaeufe'] = { laeufe: [] };
+      js("STATE.offeneKarte = 'Thor'");
+      await zeige('karten');
+      const laedtNicht = (sel) => $(sel).dispatchEvent(new Ereignis('error'));
+    """
+
+    def test_halb_getippte_adresse_entfernt_die_design_vorschau_nicht(self):
+        d = self.fuehre_aus(self.KARTE + r"""
+          const tippe = (text) => {
+            const feld = $('[data-feld="bild_3"]');
+            feld.value = text; feld.dispatchEvent(new Ereignis('input', { bubbles: true }));
+          };
+          const bild = '[data-design-bild="3"]';
+          tippe('https://i.imgur.com/3');
+          laedtNicht(bild);
+          const kaputt = $(bild).hidden;
+          tippe('https://i.imgur.com/3.png');
+          ergebnis({ kaputt, wiederDa: !$(bild).hidden, adresse: $(bild).src });
+        """)
+        self.assertEqual(d, {"kaputt": True, "wiederDa": True, "adresse": "https://i.imgur.com/3.png"})
+
+    def test_design_2_erscheint_auch_wenn_design_1_nicht_laedt(self):
+        d = self.fuehre_aus(self.KARTE + r"""
+          await klick('#kVorschau');
+          laedtNicht('.dv-bild');
+          const kaputt = $('.dv-bild').hidden;
+          await knopf('#modalBody', 'Design 2');
+          ergebnis({ kaputt, wiederDa: !$('.dv-bild').hidden, adresse: $('.dv-bild').src });
+        """)
+        self.assertEqual(d, {"kaputt": True, "wiederDa": True, "adresse": "https://i.imgur.com/2.png"})
+
+    def test_sonst_steht_dort_das_ersatzzeichen(self):
+        d = self.fuehre_aus(self.KARTE + r"""
+          laedtNicht('.karte-bild');
+          ergebnis({ zeichen: $('.karte-ohne-bild').textContent, bilder: $$('img.karte-bild').length });
+        """)
+        self.assertEqual(d, {"zeichen": "🃏", "bilder": 0})
+
+
 class RollenauftragTest(OberflaecheTest):
     SERVER = r"""
       antworten['/api/discord/1/roles'] = { bot_may_manage_roles: true, bot_top_position: 5,
@@ -495,27 +601,36 @@ class RollenauftragTest(OberflaecheTest):
       antworten['/api/roles/apply'] = (b) => (b.dry_run ? plan : { ...plan, auftrag: { id: 7 } });
       const auftrag = { id: 7, kind: 'role.apply', kind_label: 'Rollen vergeben oder entziehen' };
       antworten['/api/jobs/7'] = { ...auftrag, status: 'running' };
+      const hake = (sel) => {
+        $(sel).checked = true; $(sel).dispatchEvent(new Ereignis('change', { bubbles: true }));
+      };
       const vergib = async () => {
         await zeige('rollen');
-        $('.mPick').checked = true; $('.rPick').checked = true;
+        hake('.mPick'); hake('.rPick');
         await klick('#rLos');
         await knopf('#modalFoot', 'Ja, ausführen');
       };
-      const stand = () => ({ laufen: uhr.immer.size, meldungen: meldungen(),
-        bereich: $('.tab[data-tab="rollen"]').textContent.replace(/\s+/g, ' ') });
+      const fragen = () => anfragen.filter((a) => a.pfad === '/api/jobs/7').length;
+      const stand = async () => {
+        const jetzt = { meldungen: meldungen(),
+          bereich: $('.tab[data-tab="rollen"]').textContent.replace(/\s+/g, ' ') };
+        const bisher = fragen();
+        await vergeht(30000);
+        return { ...jetzt, fragtWeiter: fragen() > bisher };
+      };
     """
 
     def test_fehlgeschlagener_auftrag_wird_gezeigt_und_beendet(self):
         d = self.fuehre_aus(self.SERVER + r"""
           await vergib();
-          const vorher = stand();
+          const vorher = await stand();
           antworten['/api/jobs/7'] = { ...auftrag, status: 'failed', error: 'Dem Bot fehlt das Recht.' };
           await takt();
-          ergebnis({ vorher, nachher: stand() });
+          ergebnis({ vorher, nachher: await stand() });
         """)
-        self.assertEqual(d["vorher"]["laufen"], 1)
+        self.assertTrue(d["vorher"]["fragtWeiter"])
         self.assertIn("läuft", d["vorher"]["bereich"])
-        self.assertEqual(d["nachher"]["laufen"], 0)
+        self.assertFalse(d["nachher"]["fragtWeiter"])
         self.assertIn("Dem Bot fehlt das Recht.", d["nachher"]["bereich"])
         self.assertTrue(any("Dem Bot fehlt das Recht." in m for m in d["nachher"]["meldungen"]))
 
@@ -525,9 +640,9 @@ class RollenauftragTest(OberflaecheTest):
             nicht_erlaubt: [{ user_id: '222', name: 'Max', role_id: '9', grund: 'Steht zu hoch.' }],
             fehlgeschlagen: [{ user_id: '333', role_id: '9', grund: 'Discord meldet: 500' }] } };
           await vergib();
-          ergebnis(stand());
+          ergebnis(await stand());
         """)
-        self.assertEqual(d["laufen"], 0)
+        self.assertFalse(d["fragtWeiter"])
         self.assertIn("Nicht geklappt (2):", d["bereich"])
         self.assertIn("Max, Rolle Mod: Steht zu hoch.", d["bereich"])
         self.assertIn("333, Rolle Mod: Discord meldet: 500", d["bereich"])
@@ -535,14 +650,16 @@ class RollenauftragTest(OberflaecheTest):
 
     def test_abfrage_endet_auch_ohne_anzeigefeld(self):
         d = self.fuehre_aus(self.SERVER + r"""
-          antworten['/api/jobs/7'] = { ...auftrag, status: 'failed', error: 'Kaputt.' };
           js('beobachteAuftrag(7)');
-          await ruhe(); await takt();
-          ergebnis({ laufen: uhr.immer.size, meldungen: meldungen() });
+          await vergeht(30000);
+          const nieDa = fragen();
+          await vergib();
+          const da = fragen();
+          await zeige('rollen');              // zeichnet neu, das Feld von eben gibt es nicht mehr
+          const s = await stand();
+          ergebnis({ nieDa, da, fragtWeiter: s.fragtWeiter, meldungen: s.meldungen });
         """)
-        self.assertEqual(d["laufen"], 0)
-        self.assertEqual(len(d["meldungen"]), 1)
-        self.assertIn("Kaputt.", d["meldungen"][0])
+        self.assertEqual(d, {"nieDa": 0, "da": 1, "fragtWeiter": False, "meldungen": []})
 
     def test_modus_direkt_zeigt_was_nicht_geklappt_hat(self):
         """Ohne Auftrag sagt nur diese Antwort, ob Discord zugestimmt hat. Vorher stand immer „Ausgeführt.“"""
@@ -550,9 +667,9 @@ class RollenauftragTest(OberflaecheTest):
           antworten['/api/roles/apply'] = (b) => (b.dry_run ? plan : { ...plan, ausgefuehrt: 0,
             fehlgeschlagen: [{ user_id: '222', role_id: '9', grund: 'Dem Bot fehlt das Recht.' }] });
           await vergib();
-          ergebnis({ ...stand(), art: $('#rErgebnis .notice').className });
+          ergebnis({ ...await stand(), art: $('#rErgebnis .notice').className });
         """)
-        self.assertIn("0 von 1 Änderung(en)", d["bereich"])
+        self.assertIn("0 von 1 Änderung bei 1 Mitglied und 1 Rolle.", d["bereich"])
         self.assertIn("Rolle Mod: Dem Bot fehlt das Recht.", d["bereich"])
         self.assertIn("warn", d["art"])
         self.assertEqual(d["meldungen"], ["Nicht alles hat geklappt (1): Dem Bot fehlt das Recht."])
@@ -561,9 +678,9 @@ class RollenauftragTest(OberflaecheTest):
         d = self.fuehre_aus(self.SERVER + r"""
           antworten['/api/roles/apply'] = (b) => (b.dry_run ? plan : { ...plan, ausgefuehrt: 1, fehlgeschlagen: [] });
           await vergib();
-          ergebnis({ ...stand(), art: $('#rErgebnis .notice').className });
+          ergebnis({ ...await stand(), art: $('#rErgebnis .notice').className });
         """)
-        self.assertIn("1 von 1 Änderung(en)", d["bereich"])
+        self.assertIn("1 von 1 Änderung bei 1 Mitglied und 1 Rolle.", d["bereich"])
         self.assertNotIn("Nicht geklappt", d["bereich"])
         self.assertIn("ok", d["art"])
         self.assertEqual(d["meldungen"], [])
@@ -571,11 +688,23 @@ class RollenauftragTest(OberflaecheTest):
     def test_nicht_abrufbarer_auftrag_endet_mit_meldung(self):
         d = self.fuehre_aus(self.SERVER + r"""
           antworten['/api/jobs/7'] = new Fehler(404, { detail: 'Diesen Auftrag gibt es nicht.' });
-          js('beobachteAuftrag(7)');
-          await ruhe();
-          ergebnis({ laufen: uhr.immer.size, meldungen: meldungen() });
+          await vergib();
+          await vergeht(20000);               // erst nach fuenf vergeblichen Versuchen
+          ergebnis(await stand());
         """)
-        self.assertEqual(d, {"laufen": 0, "meldungen": ["Diesen Auftrag gibt es nicht."]})
+        self.assertIn("lässt sich gerade nicht abrufen (Diesen Auftrag gibt es nicht.)", d["bereich"])
+        self.assertFalse(d["fragtWeiter"])
+
+    def test_kurzer_aussetzer_beendet_die_abfrage_nicht(self):
+        d = self.fuehre_aus(self.SERVER + r"""
+          antworten['/api/jobs/7'] = new Fehler(502, null);
+          await vergib();
+          antworten['/api/jobs/7'] = { ...auftrag, status: 'done', result: {} };
+          await vergeht(5000);
+          ergebnis(await stand());
+        """)
+        self.assertEqual(d["meldungen"], ["Rollen vergeben oder entziehen: fertig."])
+        self.assertFalse(d["fragtWeiter"])
 
 
 class KleinigkeitenTest(OberflaecheTest):

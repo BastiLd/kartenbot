@@ -1,9 +1,9 @@
 # Übergabe — Kartenbot Web
 
-Stand: 7. August 2026, Version 1.4.1 — ergänzt am 19./20. September 2026 um
-Teil 1, Plan 1 (Designs) und Plan 2 (Level, Einladungen): Web 1.5.0,
-Bot 2.5.0, beides noch nicht in `main`. Am 23. Dezember 2026 kam die große
-Durchsicht dazu (Bot 2.5.1, Web 1.5.1), siehe eigener Abschnitt.
+Stand: 24. Dezember 2026. Auf dem Branch `opus/durchsicht-und-fixes` liegt alles
+zusammen (Bot 2.5.1, Web 1.5.1): Teil 1 mit Designs, Level und Einladungen, die
+große Durchsicht und der Website-Stand von `main` (Web 1.5.0, „Eine Website statt
+zwei“). In `main` fehlen davon noch Teil 1 und die Durchsicht.
 Diese Datei ist für eine neue Sitzung
 gedacht: Sie sagt, wo alles liegt, was fertig ist, was als Nächstes ansteht
 und welche Fallen es gibt.
@@ -47,9 +47,13 @@ Danach drei getrennte Teile — **wer nur einen aktualisiert, bekommt Fehler,
 die wie Programmfehler aussehen, aber keine sind.**
 
 1. **Bot** — im Bot-Manager von GitHub holen, **neu starten**.
-2. **Backend** — Portainer → Stacks → `kartenbot-web` → *Update the stack*.
-3. **Oberfläche** — `web/static/` als ZIP packen, in WebHafen hochladen
-   („Ordner vorher leeren"), dann Strg+F5.
+2. **Backend** — Portainer → *local* → Stacks → `kartenbot-web` →
+   *Pull and redeploy* → *Update*. Portainer holt den Code von GitHub und baut
+   selbst; *Re-pull image* braucht es dafür nicht.
+3. **Oberfläche** — `web/static/` als ZIP packen, in WebHafen über „ZIP
+   hochladen" auswählen und **beide Fragen mit OK** bestätigen (entpacken,
+   Ordner vorher leeren), dann Strg+F5. Wer bei der ersten Frage abbricht,
+   hat die ZIP nur als Datei daneben liegen und sieht weiter die alte Seite.
 
 Zum Nachsehen, ob der Push angekommen ist: Im Bot-Manager steht unter
 *Settings* der **Remote commit**. Steht dort nicht der neueste Commit, hilft
@@ -109,9 +113,27 @@ brauchen 3, in `bot.py` oder `services/` brauchen 1.
 
 **Statistikseite aufgeräumt**: Oben vier Kennzahlen, dann der Tagesverlauf
 (der fehlte ganz, obwohl er längst berechnet wurde), Helden und Siegquoten,
-Uhrzeit. Alles Weitere steckt unter „Mehr Zahlen". Wer es genauer braucht,
-kommt über einen Knopf zum alten Dashboard — die Adresse steht in den
-Einstellungen (`dashboard.url`, derzeit `http://192.168.68.10:7859/`).
+Uhrzeit. Alles Weitere steckt unter „Mehr Zahlen".
+
+**Eine Website statt zwei** (Version 1.5.0): Alles, was nur das alte Dashboard
+(`website/`, Port 7859) konnte, steht jetzt hier. Der Verweis dorthin und die
+Einstellung `dashboard.url` sind entfallen.
+
+- **Live-Betrieb** (`web/app/betrieb.py`): Sitzungen, Threads, Timer,
+  Handelsposten, Anfragen. Aufgeräumtes und gelöschte Angebote landen im
+  Papierkorb. Eine Sitzung zu beenden ändert nur die Datenbank; ein Kampf, der
+  im Discord gerade läuft, läuft dort weiter.
+- **Protokolle**: Bot-Log (`web/app/logparse.py`), Website, Infinitydust und
+  der Verlauf des alten Dashboards.
+- **Spielerkarte** mit Kämpfen, Siegquote, Vorlieben, Missionen und Handel.
+- **Update-Hinweis** in der Seitenleiste (`web/app/aktualisierung.py`):
+  vergleicht `web/VERSION` auf `main` mit dem laufenden Stand.
+- **Behoben:** `/api/cards` lieferte immer die Werte aus `karten.py`. Eine
+  gespeicherte Änderung stand nach dem Neuladen nicht mehr im Editor, und das
+  nächste Speichern hob sie wieder auf. Jetzt legt
+  `karteneditor.abweichungen()` die Änderungen über den Katalog.
+- **Nicht übernommen:** ein Knopf zum Löschen aller Daten eines Spielers.
+  Den Weg dafür gibt es nur als `/api/actions/player/delete`.
 
 **Zweites KI-Modell und KI-Beurteilung** (Stufe 5, Schritte 4–5):
 
@@ -177,7 +199,8 @@ Einstellungen (`dashboard.url`, derzeit `http://192.168.68.10:7859/`).
   den globalen Zufall auf einen festen Startwert — wer dazwischen abgibt,
   lässt einen echten Kampf im Spiel auf einem bekannten Startwert laufen.
 
-680 Tests grün: `.venv/Scripts/python.exe -m pytest -q`
+Tests: `.venv/Scripts/python.exe -m pytest -q`. Wie viele grün sein müssen, steht unten
+bei „Vor dem Loslegen prüfen“.
 
 ### Wie die Zug-Mitschrift gebaut ist
 
@@ -254,7 +277,7 @@ belegt, dass dabei Zahl für Zahl dasselbe herauskommt wie bei
 
 ---
 
-## Teil 1, Plan 1: Alternative Karten-Designs (Bot 2.4.0, Web 1.5.0)
+## Teil 1, Plan 1: Alternative Karten-Designs (Bot 2.4.0, Web 1.5.1)
 
 Stand 19. September 2026, gebaut nach `docs/dev/TEIL-1_PLAN-1_Designs.md` auf
 dem Branch `opus/teil-1-designs-und-level` (Tags `teil1-start`,
@@ -293,9 +316,9 @@ sich Designs über den Grundnamen „Iron-Man".
   Textzeile „🎨 Design ändern: /design" — nur für Spieler mit wählbarem Design.
 
 **Nebenbei behoben:**
-- Der Karten-Editor zeigte immer karten.py statt des gespeicherten Stands
-  (`/api/cards` → jetzt `cards.catalog_aktuell()`). Wer eine Karte zweimal
-  speicherte, überschrieb still die erste Änderung.
+- Der Karten-Editor zeigte immer karten.py statt des gespeicherten Stands.
+  Wer eine Karte zweimal speicherte, überschrieb still die erste Änderung
+  (dieselbe Reparatur wie in Web 1.5.0: `karteneditor.abweichungen()`).
 - Nach „Wieder wie im Bot" verschwinden `bild_2`/`bild_3` im Bot sofort
   (`card_store._design_felder_zurueckholen`). **Für alle anderen Felder gilt
   weiterhin:** Zurücksetzen wirkt im Bot erst nach einem Neustart.
@@ -358,6 +381,8 @@ Was sich für Spieler und Admins ändert, steht in `docs/releases/release_notes_
 | Kampf-Log | `_update_battle_log_message` schreibt im Hintergrund und nur den neuesten Stand. |
 | Kartenwahl | `OwnedCardSelectView` für Kampf und Missionen, mit Blättern, Styles und Abbrechen. |
 | Tests | `scripts/run_tests.ps1` benutzt pytest. `unittest discover` übergeht über die Hälfte. |
+| Oberfläche | `tests/test_web_oberflaeche.py` führt die echte `app.js` in Node aus, mit nachgebauter Seite und nachgebautem Server. Die Zeit steht dort still, bis der Test `vergeht(ms)` aufruft. |
+| Aufträge | `beobachteAuftrag(id, kasten, danach)` braucht immer einen Kasten auf der Seite. Verschwindet er, hört die Abfrage auf. Was bei einzelnen Rollen nicht geklappt hat, steht mit Grund im Kasten. |
 
 **Offen, braucht eine Entscheidung:** Schwierigkeit von „Goldener Käfig“, der Schalter
 `mission_enemies_use_all_attacks`, und die Liste „ad user / ad role“ in `/op-verwaltung`
@@ -477,6 +502,38 @@ und der macht eine **flache Kopie**: Die Liste zu *ersetzen* käme dort nicht
 an, die Objekte zu *ändern* schon. Im Bot heißt die Liste `RAW_KARTEN`, nicht
 `karten`.
 
+**Fehler 502 auf der Anmeldeseite** kommt vom WebHafen, nicht vom Programm:
+Er erreicht das Backend nicht. Zum Eingrenzen
+`http://192.168.68.10:8090/api/health` öffnen — antwortet das, ist das API-Ziel
+der Website falsch. Antwortet es nicht, in Portainer beim Stack nach unten zu
+den Containern schauen: Steht dort *running*, aber bei *IP Address* und
+*Published Ports* nur ein Strich, stürzt das Backend beim Start ab und Docker
+startet es endlos neu. Den Grund nennt das Protokoll des Containers (*Logs*).
+Antwortet es mit `"datenbank": false`, läuft das Backend, kommt aber nicht an
+die Datenbank; warum, steht auf der Anmeldeseite und im Protokoll.
+
+**Das alte Dashboard (7859) kann die Datenbank für alle sperren.** Bis Version
+1.2.1 bindet es `kartenbot.db-wal` und `kartenbot.db-shm` einzeln ein. Diese Dateien gibt es nur,
+solange jemand die Datenbank offen hat. Startet das Dashboard, während der Bot
+steht, legt Docker an ihrer Stelle **Ordner** an, und danach bekommen Bot,
+Website und Dashboard die Datenbank nicht mehr auf („unable to open database
+file"). Die Daten sind dabei unversehrt. Das Backend räumt solche leeren Ordner
+selbst weg (`_raeume_falsche_ordner` in `database.py`), der Bot muss danach neu
+gestartet werden. Auf Dauer hilft, das alte Dashboard abzuschalten: Kartenbot
+Web kann seit 1.5.0 alles, was es konnte. Wer es behalten will, legt seinen Stack
+mit der `website/docker-compose.yml` ab 1.2.2 neu an. Sie bindet den ganzen
+Bot-Ordner ein, dann entstehen die Ordner nicht mehr.
+
+**Die Versionsnummer steht an vier Stellen**: `web/VERSION`,
+`OBERFLAECHE_VERSION` in `app.js` und zweimal hinter `?v=` in `index.html`.
+Bleibt `index.html` zurück, zeigt der Browser nach dem Hochladen alte Dateien.
+Tests prüfen alle vier.
+
+**Überfahr-Effekte gehören ans Ende von `style.css`**, in den Block
+`@media (hover: hover) and (pointer: fine)`. Außerhalb davon bleiben sie auf
+dem Handy nach dem Antippen kleben. Rahmen in rollenden Bereichen liegen innen,
+sonst schneidet der Bereich sie ab.
+
 **Foren haben kein `history()`.** `discord.ForumChannel` kennt die Methode
 nicht — seine Beiträge sind Threads. Siehe `_lesbare_quellen()` in
 `services/history_scan.py`.
@@ -510,8 +567,12 @@ Rückweg: BOM abschneiden, als Windows-1252 kodieren, als UTF-8 lesen.
 **Das Formular schickt immer alle Felder.** `karteneditor.setze()` ersetzt
 den gespeicherten Stand komplett. Zeigt der Editor also einen veralteten
 Wert, wird genau der beim nächsten Speichern zurückgeschrieben. Deshalb muss
-`/api/cards` den gespeicherten Stand liefern (`catalog_aktuell`), nicht
-`catalog()`.
+`/api/cards` den gespeicherten Stand liefern, also
+`cards.catalog(karteneditor.abweichungen())` und nicht `cards.catalog()`.
+
+**Ein Bild, das nicht lädt, ersetzt die Oberfläche durch 🃏** (`bindeGlobales()`
+in `app.js`). Ausgenommen sind die Vorschaubilder `.design-mini` und `.dv-bild`:
+Sie werden nur ausgeblendet, weil gleich eine andere Adresse darin stehen kann.
 
 **`anwenden()` legt nur auf, was in einer Änderung steht.** Verschwindet
 eine Änderung (Zurücksetzen), bleibt der alte Wert an der laufenden Karte
@@ -577,11 +638,11 @@ git log --oneline -5
 .venv-Python -m pytest -q
 ```
 
-Erwartung: sauberer Stand, 680 Tests grün, `main` und
+Erwartung: sauberer Stand, 730 Tests grün, `main` und
 `feature/web-dashboard` auf demselben Commit. Auf dem Branch
-`opus/teil-1-designs-und-level`: nach Plan 1 **765 Tests**, nach Plan 2
-**885 Tests** grün. Die `.venv` braucht dafür zusätzlich `pytest` und
-`web/requirements.txt`.
+`opus/durchsicht-und-fixes` sind es **1136 Tests**. Die `.venv` braucht
+dafür zusätzlich `pytest` und `web/requirements.txt`. Für die Tests der
+Oberfläche muss Node installiert sein, sonst werden sie übersprungen.
 
 **Und das Wichtigste vor jeder Fehlersuche:** Steht in der Seitenleiste
 „Oberfläche vX · Backend vY" oder ein Balken oben auf der Seite, ist nichts

@@ -33,29 +33,18 @@ def available() -> bool:
     return bool(cards)
 
 
-def catalog() -> list[dict]:
+def catalog(aenderungen: dict[str, dict] | None = None) -> list[dict]:
     """Alle Karten mit ihren Varianten, aufbereitet für die Oberfläche.
 
-    Der Stand aus karten.py — ohne die Änderungen, die über die Website
-    gespeichert wurden. Für die Anzeige im Editor: `catalog_aktuell()`.
-    """
-    cards, iter_variants = _load()
-    return [_eintrag(card, iter_variants) for card in cards]
-
-
-def catalog_aktuell(aenderungen: dict[str, dict]) -> list[dict]:
-    """Wie `catalog()`, aber mit den gespeicherten Änderungen darüber gelegt.
-
-    So sieht der Editor, was der Bot wirklich benutzt. Ohne das zeigte er
-    immer karten.py, und wer eine Karte zweimal speicherte, überschrieb still
-    die erste Änderung. ``aenderungen`` ist Kartenname -> gespeicherte Felder
-    (dasselbe, was der Bot in card_store.anwenden() auflegt).
+    ``aenderungen`` (Kartenname -> geänderte Felder, siehe
+    karteneditor.abweichungen()) legt sich über den Stand aus der Datei - so
+    wie es der Bot mit seiner laufenden Liste auch tut.
     """
     cards, iter_variants = _load()
     out = []
     for card in cards:
-        aenderung = aenderungen.get(str(card.get("name"))) or {}
-        out.append(_eintrag({**card, **aenderung} if aenderung else card, iter_variants))
+        eigene = (aenderungen or {}).get(card.get("name"))
+        out.append(_eintrag({**card, **eigene} if eigene else card, iter_variants))
     return out
 
 
@@ -155,9 +144,9 @@ def alter_bestandsname(bestand: str) -> str | None:
     return None
 
 
-def rarities() -> dict[str, list[str]]:
+def rarities(aenderungen: dict[str, dict] | None = None) -> dict[str, list[str]]:
     gruppen: dict[str, list[str]] = {}
-    for card in catalog():
+    for card in catalog(aenderungen):
         key = str(card.get("seltenheit") or "unbekannt").strip().lower()
         gruppen.setdefault(key, []).append(str(card["name"]))
     return gruppen

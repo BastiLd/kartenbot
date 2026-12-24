@@ -42,6 +42,14 @@ def _payload(raw) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _liste(raw) -> list:
+    try:
+        data = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
+
+
 def _events(con, since: int, where: str = "", params: tuple = ()) -> list[dict]:
     clause = "WHERE created_at >= ?" if since else "WHERE 1=1"
     sql = (f"SELECT * FROM analytics_events {clause} {where} "
@@ -73,7 +81,8 @@ def overview() -> dict:
             "units_gesamt": scalar(con, "SELECT COALESCE(SUM(amount), 0) FROM user_units"),
             "teams": scalar(con, "SELECT COUNT(*) FROM user_teams"),
             "server": scalar(con, "SELECT COUNT(*) FROM guild_config"),
-            "sitzungen": scalar(con, "SELECT COUNT(*) FROM active_sessions"),
+            "sitzungen": scalar(
+                con, "SELECT COUNT(*) FROM active_sessions WHERE status = 'active'"),
         }
         letzte_aktionen = fetch_all(
             con, "SELECT created_at, event_type, command_name, actor_user_id, guild_id "
@@ -136,9 +145,23 @@ def player_detail(user_id: str | int) -> dict:
         daily = fetch_one(con, "SELECT * FROM user_daily WHERE user_id = ?", (uid,))
         einladungen = fetch_one(con, "SELECT * FROM invite_stats WHERE user_id = ?", (uid,))
         ereignisse = fetch_all(
-            con, "SELECT created_at, event_type, command_name, guild_id, hero_name, attack_name "
+            con, "SELECT created_at, event_type, command_name, guild_id, hero_name, attack_name, "
+                 "session_kind, actor_user_id, payload_json "
                  "FROM analytics_events WHERE actor_user_id = ? OR target_user_id = ? "
-                 "ORDER BY created_at DESC LIMIT 150", (uid, uid))
+                 "ORDER BY created_at DESC LIMIT 2000", (uid, uid))
+        ereignisse_gesamt = fetch_one(
+            con, "SELECT COUNT(*) AS anzahl, MIN(created_at) AS zuerst FROM analytics_events "
+                 "WHERE actor_user_id = ? OR target_user_id = ?", (uid, uid)) or {}
+        missionen = fetch_all(
+            con, "SELECT id, status, created_at, mission_data FROM mission_requests "
+                 "WHERE user_id = ? ORDER BY created_at DESC LIMIT 50", (uid,))
+        handel = fetch_all(
+            con, "SELECT code, card_name, preis, timestamp FROM tradingpost "
+                 "WHERE seller_id = ? ORDER BY timestamp DESC LIMIT 50", (uid,))
+        einladungsverlauf = fetch_all(
+            con, "SELECT inviter_id, invitee_id, status, created_at FROM invite_history "
+                 "WHERE inviter_id = ? OR invitee_id = ? ORDER BY created_at DESC LIMIT 50",
+            (uid, uid))
         dust_protokoll = fetch_all(
             con, "SELECT * FROM admin_dust_audit WHERE target_id = ? "
                  "ORDER BY created_at DESC LIMIT 50", (uid,))
@@ -159,23 +182,75 @@ def player_detail(user_id: str | int) -> dict:
             row["tags"] = json.loads(row.pop("tags_json", None) or "[]")
         except ValueError:
             row["tags"] = []
+    for row in missionen:
+        data = _payload(row.pop("mission_data", None))
+        row["name"] = data.get("name") or data.get("mission") or data.get("title") or ""
 
     return {
+        **_spielverlauf(str(uid), ereignisse),
+        "ereignisse_gesamt": int(ereignisse_gesamt.get("anzahl") or 0),
+        "zuerst_gesehen": ereignisse_gesamt.get("zuerst"),
+        "zuletzt_gesehen": ereignisse[0]["created_at"] if ereignisse else None,
+        "missionen": missionen,
+        "handel": handel,
+        "einladungsverlauf": einladungsverlauf,
         "user_id": str(uid),
         "karten": karten,
         "karten_gesamt": sum(k["anzahl"] for k in karten),
         "karten_verschieden": len(karten),
         "infinitydust": dust,
         "units": units,
-        "team": team,
+        "team": _liste((team or {}).get("team")),
         "buffs": buffs,
         "daily": daily,
         "einladungen": einladungen,
-        "ereignisse": ereignisse,
+        "ereignisse": ereignisse[:150],
         "dust_protokoll": dust_protokoll,
         "profile": profile,
         "moderation": moderation,
         "rollen_verlauf": rollen_verlauf,
+    }
+
+
+def _spielverlauf(uid: str, ereignisse: list[dict]) -> dict:
+    """Aus den Ereignissen einer Person: Kämpfe, Vorlieben, Aktivität."""
+    pro_tag: Counter = Counter()
+    befehle: Counter = Counter()
+    helden: Counter = Counter()
+    kaempfe = []
+    for e in ereignisse:
+        if e.get("created_at"):
+            pro_tag[_day(e["created_at"])] += 1
+        data = _payload(e.pop("payload_json", None))
+        # Bei Ereignissen, die jemand anderes ausgelöst hat, ist diese Person
+        # nur das Ziel - die Vorlieben des anderen gehören nicht hierher.
+        selbst = e.get("actor_user_id") == uid
+        if selbst and e.get("command_name"):
+            befehle[e["command_name"]] += 1
+        if selbst and e.get("event_type") == "attack_used" and e.get("hero_name"):
+            helden[e["hero_name"]] += 1
+        if e.get("event_type") != "fight_result":
+            continue
+        # Alte Einträge kennen nur den Auslöser, und das war der Gewinner.
+        gewonnen = str(data["winner_id"]) == uid if data.get("winner_id") else selbst
+        eigen, fremd = ("winner", "loser") if gewonnen else ("loser", "winner")
+        kaempfe.append({
+            "created_at": e["created_at"], "gewonnen": gewonnen,
+            "held": data.get(f"{eigen}_hero") or "?",
+            "gegner_held": data.get(f"{fremd}_hero") or "?",
+            "gegner_id": str(data.get(f"{fremd}_id") or ""),
+            "runden": data.get("rounds"),
+            "art": KAMPFARTEN.get(e.get("session_kind"), e.get("session_kind") or ""),
+        })
+    siege = sum(1 for k in kaempfe if k["gewonnen"])
+    return {
+        "kaempfe": kaempfe[:100],
+        "siege": siege,
+        "niederlagen": len(kaempfe) - siege,
+        "siegquote": round(siege * 100 / len(kaempfe)) if kaempfe else None,
+        "top_befehle": _top(befehle, 10),
+        "top_helden": _top(helden, 10),
+        "pro_tag": [{"tag": tag, "anzahl": n} for tag, n in sorted(pro_tag.items())][-60:],
     }
 
 
@@ -192,17 +267,31 @@ def statistics(range_key: str = "30d") -> dict:
             con, "SELECT karten_name, SUM(anzahl) AS anzahl FROM user_karten "
                  "GROUP BY karten_name ORDER BY anzahl DESC LIMIT 20")
         einladungen = fetch_all(
-            con, "SELECT user_id, invited_count FROM invite_stats "
-                 "ORDER BY invited_count DESC LIMIT 15")
+            con, "SELECT user_id, completed_invites AS anzahl FROM invite_stats "
+                 "WHERE completed_invites > 0 ORDER BY completed_invites DESC LIMIT 15")
         # Was gerade laeuft - eine Zahl, die man sonst nirgends sieht.
         laufende = fetch_all(
             con, "SELECT kind, COUNT(*) AS anzahl FROM active_sessions "
-                 "GROUP BY kind ORDER BY anzahl DESC")
+                 "WHERE status = 'active' GROUP BY kind ORDER BY anzahl DESC")
         # Aus der Zug-Mitschrift: wie lange wird im Schnitt überlegt?
         zuege = fetch_one(
             con, "SELECT COUNT(*) AS zuege, AVG(bedenkzeit_ms) AS schnitt, "
                  "COUNT(DISTINCT session_id) AS kaempfe FROM battle_moves") or {}
+        anfragen = {
+            name: fetch_all(con, f"SELECT status, COUNT(*) AS anzahl FROM {tabelle} "
+                                 "WHERE COALESCE(created_at, 0) >= ? GROUP BY status "
+                                 "ORDER BY anzahl DESC", (since,))
+            for name, tabelle in (("kaempfe", "fight_requests"),
+                                  ("missionen", "mission_requests"),
+                                  ("einladungen", "invite_history"))}
+        teams = fetch_all(con, "SELECT team FROM user_teams")
+        daily_24h = scalar(con, "SELECT COUNT(*) FROM user_daily WHERE last_daily >= ?",
+                           (int(datetime.now(TZ).timestamp()) - 86400,))
 
+    aktive: Counter = Counter()
+    teamgroessen: Counter = Counter()
+    for zeile in teams:
+        teamgroessen[len(_liste(zeile["team"]))] += 1
     pro_tag: Counter = Counter()
     pro_stunde = [0] * 24
     befehle: Counter = Counter()
@@ -220,6 +309,8 @@ def statistics(range_key: str = "30d") -> dict:
         pro_stunde[datetime.fromtimestamp(ts, TZ).hour] += 1
         typ = event.get("event_type") or "?"
         typen[typ] += 1
+        if event.get("actor_user_id"):
+            aktive[event["actor_user_id"]] += 1
         if event.get("command_name"):
             befehle[event["command_name"]] += 1
         if event.get("hero_name"):
@@ -270,6 +361,12 @@ def statistics(range_key: str = "30d") -> dict:
         "siegquote": siegquote,
         "top_karten": karten_top,
         "top_einlader": einladungen,
+        "aktive_spieler": len(aktive),
+        "aktivste": [{"user_id": uid, "wert": n} for uid, n in aktive.most_common(12)],
+        "teamgroessen": [{"name": f"{n} {'Karte' if n == 1 else 'Karten'}", "anzahl": anzahl}
+                         for n, anzahl in sorted(teamgroessen.items())],
+        "daily_24h": daily_24h,
+        "anfragen": anfragen,
         "laufende_sitzungen": [{"name": KAMPFARTEN.get(z.get("kind"), z.get("kind") or "?"),
                                 "anzahl": z.get("anzahl")} for z in laufende],
         "mitschrift": {

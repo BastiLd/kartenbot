@@ -517,17 +517,13 @@ def _editor_mit_testdb(tmp_path, monkeypatch):
     return _web_modul("karteneditor")
 
 
-def _gespeichert(editor):
-    return {name: e["aenderungen"] for name, e in editor.alle().items()}
-
-
 def test_katalog_zeigt_gespeicherte_aenderungen(tmp_path, monkeypatch):
     cards = _web_modul("cards")
     editor = _editor_mit_testdb(tmp_path, monkeypatch)
     karte = cards.catalog()[0]
     editor.setze(karte["name"], {"hp": 777, "beschreibung": "Neu"})
 
-    aktuell = next(k for k in cards.catalog_aktuell(_gespeichert(editor)) if k["name"] == karte["name"])
+    aktuell = next(k for k in cards.catalog(editor.abweichungen()) if k["name"] == karte["name"])
     assert aktuell["hp"] == 777
     assert aktuell["beschreibung"] == "Neu"
     assert aktuell["angriffe"] == karte["angriffe"]
@@ -543,14 +539,14 @@ def test_katalog_zeigt_gespeicherte_angriffe(tmp_path, monkeypatch):
     angriffe[0]["name"] = "Umbenannt"
     editor.setze(karte["name"], {"attacks": angriffe})
 
-    aktuell = next(k for k in cards.catalog_aktuell(_gespeichert(editor)) if k["name"] == karte["name"])
+    aktuell = next(k for k in cards.catalog(editor.abweichungen()) if k["name"] == karte["name"])
     assert aktuell["angriffe"][0]["name"] == "Umbenannt"
     assert aktuell["angriffe"][0]["schaden"] == karte["angriffe"][0]["schaden"]
 
 
 def test_ohne_aenderungen_ist_der_katalog_wie_vorher():
     cards = _web_modul("cards")
-    assert cards.catalog_aktuell({}) == cards.catalog()
+    assert cards.catalog({}) == cards.catalog()
 
 
 # --------------------------------------------------------------------------
@@ -608,7 +604,7 @@ def test_design_link_speichern_und_im_katalog_sehen(tmp_path, monkeypatch):
     editor = _editor_mit_testdb(tmp_path, monkeypatch)
     name = cards.catalog()[0]["name"]
     editor.setze(name, {"bild_2": "https://i.imgur.com/a.png"})
-    aktuell = next(k for k in cards.catalog_aktuell(_gespeichert(editor)) if k["name"] == name)
+    aktuell = next(k for k in cards.catalog(editor.abweichungen()) if k["name"] == name)
     assert aktuell["bild_2"] == "https://i.imgur.com/a.png"
     assert aktuell["bild_3"] == ""
 
