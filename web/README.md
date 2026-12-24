@@ -32,6 +32,21 @@ es bisher das zweite Dashboard unter `website/` (Port 7859) brauchte.
    Bei mehreren Zwischenstationen zählt immer die **schwächste** Stufe der ganzen Kette.
    Ein gefälschter `X-Forwarded-For` kann die Stufe deshalb nie anheben, nur senken.
 
+### Discord-Login einrichten
+
+1. Im [Discord-Entwicklerportal](https://discord.com/developers/applications) die Anwendung des
+   Bots öffnen, dann *OAuth2*. *Client ID* kopieren und mit *Reset Secret* ein *Client Secret*
+   erzeugen.
+2. Dort unter *Redirects* die Adresse eintragen, unter der du die Seite öffnest, mit
+   `/api/auth/discord/callback` dahinter, zum Beispiel
+   `http://192.168.68.10:8012/api/auth/discord/callback`. Sie muss genau stimmen. Wer die Seite
+   zusätzlich über Tailscale öffnet, trägt auch diese Adresse ein. Dann speichern.
+3. In Portainer beim Stack `kartenbot-web` unter *Environment variables* `DISCORD_CLIENT_ID` und
+   `DISCORD_CLIENT_SECRET` setzen, dann *Pull and redeploy* → *Update*. Mit
+   `WEB_SESSION_SECRET` (langer Zufallstext) bleibt man auch nach einem Neustart angemeldet.
+
+Klappt es nicht, die beiden Discord-Werte wieder leeren: Dann reicht das Passwort allein.
+
 ## Wie die Website mit dem Bot spricht
 
 Reine Datenbank-Arbeit (Karten, Währung, Statistiken, Schalter) erledigt die Website selbst —

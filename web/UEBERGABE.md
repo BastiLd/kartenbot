@@ -467,7 +467,7 @@ git log --oneline -5
 .venv-Python -m pytest -q
 ```
 
-Erwartung: sauberer Stand, 730 Tests grün, `main` und
+Erwartung: sauberer Stand, 738 Tests grün, `main` und
 `feature/web-dashboard` auf demselben Commit.
 
 **Und das Wichtigste vor jeder Fehlersuche:** Steht in der Seitenleiste
