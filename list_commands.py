@@ -1,5 +1,6 @@
 import asyncio
 
+import botcore.ohne_pyc  # noqa: F401  muss vor "from bot import" stehen
 from bot import create_bot
 from db import close_db
 

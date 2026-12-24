@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import botcore.ohne_pyc  # noqa: F401  muss vor "import bot" stehen
 import bot
 from services.card_validation import validate_cards
 

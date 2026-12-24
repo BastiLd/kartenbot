@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import botcore.ohne_pyc  # noqa: E402,F401  muss vor dem ersten "import bot" stehen
+
 # Tests dürfen nie die echte kartenbot.db anfassen, auch wenn einer vergisst, sich eine eigene
 # anzulegen. Muss vor dem ersten Import von services.db stehen.
 if not os.environ.get("KARTENBOT_DB_PATH"):

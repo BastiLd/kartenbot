@@ -4,6 +4,7 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any
 
+import botcore.ohne_pyc  # noqa: F401  muss vor "import bot" stehen
 import bot as bot_module
 from services import battle_state
 from services.battle_types import CardData
