@@ -2,7 +2,8 @@
 
 Stand: 7. August 2026, Version 1.4.1 — ergänzt am 19./20. September 2026 um
 Teil 1, Plan 1 (Designs) und Plan 2 (Level, Einladungen): Web 1.5.0,
-Bot 2.5.0, beides noch nicht in `main`.
+Bot 2.5.0, beides noch nicht in `main`. Am 23. Dezember 2026 kam die große
+Durchsicht dazu (Bot 2.5.1, Web 1.5.1), siehe eigener Abschnitt.
 Diese Datei ist für eine neue Sitzung
 gedacht: Sie sagt, wo alles liegt, was fertig ist, was als Nächstes ansteht
 und welche Fallen es gibt.
@@ -337,6 +338,32 @@ weiterhin auf `opus/teil-1-designs-und-level` (Tags `teil1-plan2-start`,
    deshalb in DMs nicht. Die Knöpfe tragen stattdessen die Nummer der Rückfrage in ihrer
    `custom_id`, und `_level_rueckfragen_anmelden()` meldet beim Start alle offenen Fälle
    wieder an.
+
+---
+
+## Durchsicht Dezember 2026 (Bot 2.5.1, Web 1.5.1, website 1.2.2)
+
+Branch `opus/durchsicht-und-fixes`, abgezweigt von `opus/teil-1-designs-und-level`.
+Was sich für Spieler und Admins ändert, steht in `docs/releases/release_notes_v2.5.1.md`.
+
+**Was man beim Weiterbauen wissen muss:**
+
+| Thema | Regel |
+|---|---|
+| Datenbank | `db_context()` lässt immer nur **einen** Block arbeiten. Im Block nie auf Discord warten, `tests/test_datenbank.py` prüft das. |
+| Knöpfe | Handler, die nur einmal wirken dürfen, bekommen `@_ein_klick_zur_zeit`. |
+| Neustart | Tabelle `durable_views` (Schlüssel `message_id`) ersetzt `durable_view_registry`. `durable_exclusive = False`, wenn mehrere Nachrichten im selben Kanal gültig bleiben sollen. |
+| Discord-Störung | `_fetch_channel_or_none` und `_fetch_message_or_none` liefern `None` nur bei „gibt es nicht mehr“. Bei Störungen kommt `DiscordUnavailable`: nichts löschen, später noch einmal. |
+| Kampf | Treffer und Fähigkeiten stehen **einmal** im `BattleMechanicsMixin` (PvP, Bot, Mission und Simulation). `tests/test_effekte_ueberall.py` schlägt an, wenn ein Effekt irgendwo nichts tut. |
+| Kampf-Log | `_update_battle_log_message` schreibt im Hintergrund und nur den neuesten Stand. |
+| Kartenwahl | `OwnedCardSelectView` für Kampf und Missionen, mit Blättern, Styles und Abbrechen. |
+| Tests | `scripts/run_tests.ps1` benutzt pytest. `unittest discover` übergeht über die Hälfte. |
+
+**Offen, braucht eine Entscheidung:** Schwierigkeit von „Goldener Käfig“, der Schalter
+`mission_enemies_use_all_attacks`, und die Liste „ad user / ad role“ in `/op-verwaltung`
+(sie wird gespeichert, aber nirgends abgefragt).
+
+Der Plan für den Weihnachts-Boss mit gemessenen Werten: `docs/dev/PLAN_Weihnachts-Boss_v2.md`.
 
 ---
 
