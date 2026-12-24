@@ -239,6 +239,21 @@ def alle() -> dict:
     return out
 
 
+def abweichungen() -> dict[str, dict]:
+    """Nur die geänderten Felder, nach Kartenname - zum Drüberlegen.
+
+    Ohne Datenbank gibt es keine Änderungen. Den Katalog selbst soll das
+    nicht mitreißen, der kommt aus der Kartendatei.
+    """
+    try:
+        gespeichert = alle()
+    except database.WebDBError:
+        return {}
+    return {name: {feld: wert for feld, wert in eintrag["aenderungen"].items()
+                   if feld in AENDERBAR}
+            for name, eintrag in gespeichert.items()}
+
+
 def setze(name: str, aenderungen: dict, *, von: str = "") -> dict:
     if not any(k.get("name") == name for k in cards.catalog()):
         raise EditorFehler(f"Die Karte „{name}“ gibt es nicht.")

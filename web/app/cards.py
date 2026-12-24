@@ -33,11 +33,17 @@ def available() -> bool:
     return bool(cards)
 
 
-def catalog() -> list[dict]:
-    """Alle Karten mit ihren Varianten, aufbereitet für die Oberfläche."""
+def catalog(aenderungen: dict[str, dict] | None = None) -> list[dict]:
+    """Alle Karten mit ihren Varianten, aufbereitet für die Oberfläche.
+
+    ``aenderungen`` (Kartenname -> geänderte Felder, siehe
+    karteneditor.abweichungen()) legt sich über den Stand aus der Datei - so
+    wie es der Bot mit seiner laufenden Liste auch tut.
+    """
     cards, iter_variants = _load()
     out = []
     for card in cards:
+        card = {**card, **(aenderungen or {}).get(card.get("name"), {})}
         entry = {
             "name": card.get("name"),
             "seltenheit": card.get("seltenheit"),
@@ -107,9 +113,9 @@ def resolve(name: str) -> str | None:
     return None
 
 
-def rarities() -> dict[str, list[str]]:
+def rarities(aenderungen: dict[str, dict] | None = None) -> dict[str, list[str]]:
     gruppen: dict[str, list[str]] = {}
-    for card in catalog():
+    for card in catalog(aenderungen):
         key = str(card.get("seltenheit") or "unbekannt").strip().lower()
         gruppen.setdefault(key, []).append(str(card["name"]))
     return gruppen

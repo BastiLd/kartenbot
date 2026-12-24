@@ -223,6 +223,12 @@ async def ban(guild_id: str, user_id: str, reason: str, delete_message_seconds: 
                    headers=_reason(reason))
 
 
+async def delete_channel(channel_id: str) -> None:
+    """Löscht einen Kanal oder Thread. Discord kennt dafür nur einen Weg."""
+    await _request("DELETE", f"/channels/{channel_id}",
+                   headers=_reason("Über Kartenbot Web geschlossen"))
+
+
 async def create_role(guild_id: str, payload: dict, reason: str) -> dict:
     return await _request("POST", f"/guilds/{guild_id}/roles",
                           json=payload, headers=_reason(reason)) or {}

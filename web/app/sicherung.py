@@ -54,19 +54,26 @@ def _aufraeumen(con: sqlite3.Connection) -> int:
 
 
 def lege_ab(*, art: str, titel: str, daten: list[dict], betrifft: str = "",
-            actor: str = "") -> int | None:
-    """Etwas in den Papierkorb legen. Gibt die Nummer zurück, unter der es liegt."""
+            actor: str = "", con: sqlite3.Connection | None = None) -> int | None:
+    """Etwas in den Papierkorb legen. Gibt die Nummer zurück, unter der es liegt.
+
+    Mit ``con`` geschieht das in der laufenden Buchung des Aufrufers: Entweder
+    ist beides passiert, Ablegen und Löschen, oder keines von beiden.
+    """
     if not daten:
         return None
-    with database.write_connection() as con:
-        ensure_schema(con)
-        _aufraeumen(con)
-        cursor = con.execute(
-            "INSERT INTO web_papierkorb (erstellt_am, art, titel, betrifft, daten_json, actor) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (_jetzt().isoformat(timespec="seconds"), art, titel, betrifft,
-             json.dumps(daten, ensure_ascii=False), actor))
-        return cursor.lastrowid
+    if con is None:
+        with database.write_connection() as eigene:
+            return lege_ab(art=art, titel=titel, daten=daten, betrifft=betrifft,
+                           actor=actor, con=eigene)
+    ensure_schema(con)
+    _aufraeumen(con)
+    cursor = con.execute(
+        "INSERT INTO web_papierkorb (erstellt_am, art, titel, betrifft, daten_json, actor) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (_jetzt().isoformat(timespec="seconds"), art, titel, betrifft,
+         json.dumps(daten, ensure_ascii=False), actor))
+    return cursor.lastrowid
 
 
 def sammle_zeilen(con: sqlite3.Connection, tabellen: tuple, uid: int) -> list[dict]:

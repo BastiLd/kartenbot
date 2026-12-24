@@ -1,19 +1,21 @@
 # Kartenbot Web
 
-Eine vollwertige Website zur Steuerung des Kartenbots — zusätzlich zum Docker-Dashboard
-unter `website/`, das unverändert weiterläuft.
+Die Website zur Steuerung des Kartenbots. Seit Version 1.5.0 kann sie auch alles, wofür
+es bisher das zweite Dashboard unter `website/` (Port 7859) brauchte.
 
 ## Was sie kann
 
 | Bereich | Inhalt |
 |---|---|
 | **Übersicht** | Zustand des Bots, Laufzeit, Fehler der letzten 24 Stunden, wichtigste Zahlen |
-| **Spieler** | Karten, Infinitydust **und Units** geben oder nehmen, Seltenheits-Pakete, Steckbrief, Spielerdaten löschen |
+| **Live-Betrieb** | Laufende Sitzungen, Threads, Timer, Handelsposten und offene Anfragen — beenden, abhaken, aufräumen |
+| **Spieler** | Karten, Infinitydust **und Units** geben oder nehmen, Seltenheits-Pakete, Spielerkarte mit Kämpfen, Siegquote, Vorlieben, Missionen und Verlauf |
 | **Karten** | Der komplette Katalog mit Angriffen und Varianten, durchsuchbar |
 | **Statistiken** | Befehle, Helden, Angriffe, Siegquoten, Kartenverteilung, Aktivität nach Uhrzeit |
 | **Rollen & Mitglieder** | Jede Rolle unterhalb der Bot-Rolle vergeben, einzeln oder in Massen, mit Trockenlauf, Rechte-Übersicht, Rollen auf Zeit und Verlauf |
 | **Server-Analyse** | Chat-Verlauf auswerten und Mitglieder einordnen (Meme-Typ, der Lustige, Helfer, Nachteule, stiller Mitleser …) |
-| **Bot-Steuerung** | Wartungsmodus, Alpha, Beta, Kanalfreigaben, Protokoll aller Aktionen |
+| **Bot-Steuerung** | Wartungsmodus, Alpha, Beta, Kanalfreigaben |
+| **Protokolle** | Bot-Log mit Stufen und Suche, alle Aktionen der Website, Infinitydust-Buchungen, Verlauf des alten Dashboards |
 | **Einstellungen** | Zugang, Netzbereiche, Ollama samt Modell-Finder, Ausführungsart, Darstellung |
 
 ## Zugang — drei Schlösser hintereinander
@@ -87,7 +89,8 @@ Rein additiv, bestehende Tabellen des Bots bleiben unberührt:
 ## Tests
 
 ```bash
-python -m pytest tests/test_web_dashboard.py
+python -m pytest tests/test_web_dashboard.py tests/test_web_betrieb.py tests/test_auslieferung.py
 ```
 
-Prüft Wortliste, Einordnungslogik, Nachrichtenauswertung und die Rangordnung der Rollen.
+Prüft Wortliste, Einordnungslogik, Nachrichtenauswertung, die Rangordnung der Rollen, den
+Live-Betrieb, das Bot-Log, die Spielerkarte und dass Oberfläche und Backend dieselbe Version tragen.

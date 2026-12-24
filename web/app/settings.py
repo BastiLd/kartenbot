@@ -65,12 +65,6 @@ DEFINITIONS: dict[str, tuple] = {
         ",".join(config.TRUSTED_VPN), "text", "Zugang", "VPN-Bereiche (Tailscale)",
         "Von hier aus ist alles außer den kritischen Aktionen erlaubt.",
     ),
-    "dashboard.url": (
-        "http://192.168.68.10:7859/", "text", "Darstellung", "Adresse der ausführlichen Statistik",
-        "Das alte Kartenbot-Dashboard mit den ausführlichen Auswertungen. "
-        "Steht hier eine Adresse, erscheint auf der Statistikseite ein Knopf dorthin. "
-        "Leer lassen, wenn es die Seite nicht mehr gibt.",
-    ),
     "mitschrift.aktiv": (
         "0", "bool", "Kämpfe", "Züge mitschreiben",
         "Aus = es wird nichts aufgezeichnet. An = der Bot hält bei jedem Zug fest, "
@@ -88,6 +82,21 @@ DEFINITIONS: dict[str, tuple] = {
         "So lange kannst du eine ausgeführte Aktion noch zurücknehmen.",
     ),
 }
+
+
+# Was in der Datenbank steht, ist für das Programm gedacht ("job", "dark").
+# Auf dem Bildschirm soll stehen, was es bedeutet.
+AUSWAHLTEXTE = {
+    "job": "Der Bot führt aus (empfohlen)",
+    "direct": "Direkt über die Website",
+    "dark": "Dunkel",
+    "light": "Hell",
+    "auto": "Automatisch (wie das System)",
+}
+
+# Einstellungen früherer Versionen. Ein Browser mit alter Oberfläche schickt
+# sie beim Speichern noch mit; das soll nicht das ganze Speichern verhindern.
+ENTFALLEN = {"dashboard.url"}
 
 
 def _now() -> str:
@@ -129,6 +138,7 @@ def get_list(key: str) -> list[str]:
 
 
 def set_many(changes: dict[str, str]) -> dict[str, str]:
+    changes = {k: v for k, v in changes.items() if k not in ENTFALLEN}
     unknown = [k for k in changes if k not in DEFINITIONS]
     if unknown:
         raise ValueError("Unbekannte Einstellung: " + ", ".join(sorted(unknown)))
@@ -155,6 +165,7 @@ def describe() -> list[dict]:
         if kind.startswith("choice:"):
             entry["type"] = "choice"
             entry["choices"] = kind.split(":", 1)[1].split(",")
+            entry["choice_labels"] = {c: AUSWAHLTEXTE.get(c, c) for c in entry["choices"]}
         out.append(entry)
     return out
 

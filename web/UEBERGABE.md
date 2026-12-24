@@ -1,6 +1,6 @@
 # Übergabe — Kartenbot Web
 
-Stand: 7. August 2026, Version 1.4.1. Diese Datei ist für eine neue Sitzung
+Stand: 24. Dezember 2026, Version 1.5.0. Diese Datei ist für eine neue Sitzung
 gedacht: Sie sagt, wo alles liegt, was fertig ist, was als Nächstes ansteht
 und welche Fallen es gibt.
 
@@ -105,9 +105,27 @@ brauchen 3, in `bot.py` oder `services/` brauchen 1.
 
 **Statistikseite aufgeräumt**: Oben vier Kennzahlen, dann der Tagesverlauf
 (der fehlte ganz, obwohl er längst berechnet wurde), Helden und Siegquoten,
-Uhrzeit. Alles Weitere steckt unter „Mehr Zahlen". Wer es genauer braucht,
-kommt über einen Knopf zum alten Dashboard — die Adresse steht in den
-Einstellungen (`dashboard.url`, derzeit `http://192.168.68.10:7859/`).
+Uhrzeit. Alles Weitere steckt unter „Mehr Zahlen".
+
+**Eine Website statt zwei** (Version 1.5.0): Alles, was nur das alte Dashboard
+(`website/`, Port 7859) konnte, steht jetzt hier. Der Verweis dorthin und die
+Einstellung `dashboard.url` sind entfallen.
+
+- **Live-Betrieb** (`web/app/betrieb.py`): Sitzungen, Threads, Timer,
+  Handelsposten, Anfragen. Aufgeräumtes und gelöschte Angebote landen im
+  Papierkorb. Eine Sitzung zu beenden ändert nur die Datenbank; ein Kampf, der
+  im Discord gerade läuft, läuft dort weiter.
+- **Protokolle**: Bot-Log (`web/app/logparse.py`), Website, Infinitydust und
+  der Verlauf des alten Dashboards.
+- **Spielerkarte** mit Kämpfen, Siegquote, Vorlieben, Missionen und Handel.
+- **Update-Hinweis** in der Seitenleiste (`web/app/aktualisierung.py`):
+  vergleicht `web/VERSION` auf `main` mit dem laufenden Stand.
+- **Behoben:** `/api/cards` lieferte immer die Werte aus `karten.py`. Eine
+  gespeicherte Änderung stand nach dem Neuladen nicht mehr im Editor, und das
+  nächste Speichern hob sie wieder auf. Jetzt legt
+  `karteneditor.abweichungen()` die Änderungen über den Katalog.
+- **Nicht übernommen:** ein Knopf zum Löschen aller Daten eines Spielers.
+  Den Weg dafür gibt es nur als `/api/actions/player/delete`.
 
 **Zweites KI-Modell und KI-Beurteilung** (Stufe 5, Schritte 4–5):
 
@@ -173,7 +191,7 @@ Einstellungen (`dashboard.url`, derzeit `http://192.168.68.10:7859/`).
   den globalen Zufall auf einen festen Startwert — wer dazwischen abgibt,
   lässt einen echten Kampf im Spiel auf einem bekannten Startwert laufen.
 
-680 Tests grün: `.venv/Scripts/python.exe -m pytest -q`
+727 Tests grün: `.venv/Scripts/python.exe -m pytest -q`
 
 ### Wie die Zug-Mitschrift gebaut ist
 
@@ -360,6 +378,16 @@ und der macht eine **flache Kopie**: Die Liste zu *ersetzen* käme dort nicht
 an, die Objekte zu *ändern* schon. Im Bot heißt die Liste `RAW_KARTEN`, nicht
 `karten`.
 
+**Die Versionsnummer steht an vier Stellen**: `web/VERSION`,
+`OBERFLAECHE_VERSION` in `app.js` und zweimal hinter `?v=` in `index.html`.
+Bleibt `index.html` zurück, zeigt der Browser nach dem Hochladen alte Dateien.
+Tests prüfen alle vier.
+
+**Überfahr-Effekte gehören ans Ende von `style.css`**, in den Block
+`@media (hover: hover) and (pointer: fine)`. Außerhalb davon bleiben sie auf
+dem Handy nach dem Antippen kleben. Rahmen in rollenden Bereichen liegen innen,
+sonst schneidet der Bereich sie ab.
+
 **Foren haben kein `history()`.** `discord.ForumChannel` kennt die Methode
 nicht — seine Beiträge sind Threads. Siehe `_lesbare_quellen()` in
 `services/history_scan.py`.
@@ -416,7 +444,7 @@ git log --oneline -5
 .venv-Python -m pytest -q
 ```
 
-Erwartung: sauberer Stand, 680 Tests grün, `main` und
+Erwartung: sauberer Stand, 727 Tests grün, `main` und
 `feature/web-dashboard` auf demselben Commit.
 
 **Und das Wichtigste vor jeder Fehlersuche:** Steht in der Seitenleiste

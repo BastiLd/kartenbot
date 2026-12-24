@@ -1,10 +1,20 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
 <title>Kartenbot Web</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0a0e17">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%83%8F%3C/text%3E%3C/svg%3E">
 <!-- Relative Pfade ohne fuehrenden Schraegstrich: so findet die Seite ihre
      Dateien in beiden Faellen - wenn WebHafen sie im Wurzelverzeichnis
-     ausliefert und wenn das Backend sie selbst ausliefert. -->
-<link rel="stylesheet" href="style.css">
+     ausliefert und wenn das Backend sie selbst ausliefert.
+     Die Nummer hinter ?v= zieht mit web/VERSION mit. Ohne sie zeigt der
+     Browser nach einem Update noch die alten Dateien aus seinem Speicher. -->
+<link rel="stylesheet" href="style.css?v=1.5.0">
+</head>
+<body>
 
 <!-- ===================== Anmeldung ===================== -->
 <div id="gate" class="gate" hidden>
@@ -53,22 +63,46 @@
     </button>
 
     <nav class="nav" id="nav" aria-label="Bereiche">
-      <button data-tab="uebersicht"  class="nav-item"><span aria-hidden="true">⚡</span> Übersicht</button>
-      <button data-tab="spieler"     class="nav-item"><span aria-hidden="true">👥</span> Spieler</button>
-      <button data-tab="karten"      class="nav-item"><span aria-hidden="true">🃏</span> Karten</button>
-      <button data-tab="statistik"   class="nav-item"><span aria-hidden="true">📈</span> Statistiken</button>
-      <button data-tab="rollen"      class="nav-item"><span aria-hidden="true">🛡</span> Rollen &amp; Mitglieder</button>
-      <button data-tab="analyse"     class="nav-item"><span aria-hidden="true">🔬</span> Server-Analyse</button>
-      <button data-tab="steuerung"   class="nav-item"><span aria-hidden="true">🎛</span> Bot-Steuerung</button>
-      <button data-tab="einstellungen" class="nav-item"><span aria-hidden="true">⚙</span> Einstellungen</button>
+      <button data-tab="uebersicht" class="nav-item">
+        <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h6V4H4zM14 20h6v-9h-6zM4 20h6v-3H4zM14 7h6V4h-6z"/></svg>
+        <span>Übersicht</span></button>
+      <button data-tab="betrieb" class="nav-item">
+        <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
+        <span>Live-Betrieb</span></button>
+      <button data-tab="spieler" class="nav-item">
+        <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.5-4 3-6 6.5-6s6 2 6.5 6M16 5a3.5 3.5 0 0 1 0 6.5M18 14.5c2 .8 3.2 2.7 3.5 5.5"/></svg>
+        <span>Spieler</span></button>
+      <button data-tab="karten" class="nav-item">
+        <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="11" height="15" rx="2"/><path d="M8 3h10a2 2 0 0 1 2 2v13"/></svg>
+        <span>Karten</span></button>
+      <button data-tab="statistik" class="nav-item">
+        <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+        <span>Statistiken</span></button>
+      <button data-tab="rollen" class="nav-item">
+        <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.2 7.7-8 9-4.8-1.3-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg>
+        <span>Rollen &amp; Mitglieder</span></button>
+      <button data-tab="analyse" class="nav-item">
+        <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M16 16l5 5M8 12.5l2-3 2 2.5 2-3.5"/></svg>
+        <span>Server-Analyse</span></button>
+      <button data-tab="steuerung" class="nav-item">
+        <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg>
+        <span>Bot-Steuerung</span></button>
+      <button data-tab="protokolle" class="nav-item">
+        <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M9 11h7M9 15h7M9 7h3"/></svg>
+        <span>Protokolle</span></button>
+      <button data-tab="einstellungen" class="nav-item">
+        <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/></svg>
+        <span>Einstellungen</span></button>
     </nav>
 
     <div class="side-foot">
       <div class="pill" id="botState"><span class="dot"></span><span>verbinde …</span></div>
+      <div class="pill hinweis" id="updateState" hidden></div>
       <div class="pill subtle" id="tierState" title="Aus welchem Netz du gerade zugreifst"></div>
       <button class="link-btn" id="logout">Abmelden</button>
     </div>
   </aside>
+  <div class="sidebar-back" id="sidebarBack"></div>
 
   <div class="main">
     <header class="topbar">
@@ -82,18 +116,20 @@
           <span class="sr-only">Server</span>
           <select id="guildSelect" title="Auf welchen Discord-Server bezieht sich diese Ansicht?"></select>
         </label>
-        <button class="icon-btn" id="refresh" title="Neu laden" aria-label="Neu laden">⟳</button>
+        <button class="icon-btn" id="refresh" title="Neu laden" aria-label="Neu laden"><span class="dreh" aria-hidden="true">⟳</span></button>
       </div>
     </header>
 
     <main class="content" id="content" tabindex="-1">
       <section class="tab" data-tab="uebersicht"></section>
+      <section class="tab" data-tab="betrieb"></section>
       <section class="tab" data-tab="spieler"></section>
       <section class="tab" data-tab="karten"></section>
       <section class="tab" data-tab="statistik"></section>
       <section class="tab" data-tab="rollen"></section>
       <section class="tab" data-tab="analyse"></section>
       <section class="tab" data-tab="steuerung"></section>
+      <section class="tab" data-tab="protokolle"></section>
       <section class="tab" data-tab="einstellungen"></section>
     </main>
   </div>
@@ -103,8 +139,8 @@
 <div class="palette" id="palette" hidden>
   <div class="palette-back" data-close></div>
   <div class="palette-box" role="dialog" aria-label="Suche">
-    <input id="paletteInput" placeholder="Nutzer, Karte, Einstellung oder Aktion suchen …"
-           autocomplete="off" spellcheck="false">
+    <input id="paletteInput" placeholder="Spieler, Karte oder Aktion …"
+           aria-label="Suchen" autocomplete="off" spellcheck="false">
     <div class="palette-results" id="paletteResults"></div>
     <div class="palette-foot">
       <span><kbd>↑</kbd><kbd>↓</kbd> wählen</span>
@@ -116,7 +152,7 @@
 
 <div class="modal" id="modal" hidden>
   <div class="modal-back" data-close></div>
-  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="modal-box" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal-head">
       <h2 id="modalTitle"></h2>
       <button class="icon-btn" data-close aria-label="Schließen">✕</button>
@@ -128,4 +164,6 @@
 
 <div class="toasts" id="toasts" aria-live="polite"></div>
 
-<script src="app.js"></script>
+<script src="app.js?v=1.5.0"></script>
+</body>
+</html>
