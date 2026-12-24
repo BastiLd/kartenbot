@@ -3255,7 +3255,7 @@ RENDER.betrieb = async (ziel) => {
     ...d.einladungen.map((a) => ({ am: a.created_at, text: `<span class="tag">Einladung</span>
       ${person(a.inviter_id)} hat ${person(a.invitee_id)} eingeladen` })),
   ].sort((a, b) => b.am - a.am);
-  const aufraeumen = [['sitzungen', 'Sitzungen'], ['threads', 'Threads'], ['timer', 'Timer']];
+  const aufraeumen = [['sitzungen', 'Sitzungen', 'Sitzung'], ['threads', 'Threads', 'Thread'], ['timer', 'Timer', 'Timer']];
 
   ziel.innerHTML = `
     <div class="grid cols-4">
@@ -3329,11 +3329,12 @@ RENDER.betrieb = async (ziel) => {
     <div class="panel">
       <div class="panel-head"><h2>Aufräumen</h2>
         <p class="muted">Entfernt Beendetes und alles, was sich seit 24 Stunden nicht mehr gerührt hat.
-          Es liegt danach im Papierkorb (Bot-Steuerung) und lässt sich zurückholen.</p></div>
+          Das können auch pausierte Missionen sein: Spielt jemand weiter, trägt der Bot sie wieder ein.
+          Alles liegt danach im Papierkorb (Bot-Steuerung) und lässt sich zurückholen.</p></div>
       <div class="umschalter">
-        ${aufraeumen.map(([was, name]) => `<button class="btn" data-aufraeumen="${was}"
+        ${aufraeumen.map(([was, name, eins]) => `<button class="btn" data-aufraeumen="${was}"
           ${d.aufraeumbar[was] ? '' : 'disabled'}>${d.aufraeumbar[was]
-            ? `${num(d.aufraeumbar[was])} ${name} aufräumen` : `${name}: nichts zu tun`}</button>`).join('')}
+            ? `${anzahl(d.aufraeumbar[was], eins, name)} aufräumen` : `${name}: nichts zu tun`}</button>`).join('')}
       </div>
     </div>`;
 

@@ -731,6 +731,29 @@ class KleinigkeitenTest(OberflaecheTest):
         self.assertEqual(d[2]["unter"], "nur über Admins")
 
 
+class AufraeumenTest(OberflaecheTest):
+    def test_knopf_nennt_die_anzahl_und_laesst_sich_zuruecknehmen(self):
+        d = self.fuehre_aus(r"""
+          antworten['/api/betrieb'] = { zahlen: {}, aufraeumbar: { sitzungen: 2, threads: 1, timer: 0 }, namen: {},
+            sitzungen: [], threads: [], timer: [], handelsposten: [], kampfanfragen: [], einladungen: [] };
+          antworten['/api/betrieb/aufraeumen'] = { entfernt: 1, papierkorb_id: 4 };
+          antworten['/api/papierkorb/4/zurueckholen'] = { gesamt: 1, fehler: [] };
+          await zeige('betrieb');
+          const knoepfe = $$('[data-aufraeumen]').map((b) => [b.textContent, b.disabled]);
+          await klick('[data-aufraeumen="threads"]');
+          await knopf('#modalFoot', 'Ja, aufräumen');
+          const text = meldungen();
+          await knopf('#toasts', 'Rückgängig');
+          ergebnis({ knoepfe, text, geraeumt: gesendet('/api/betrieb/aufraeumen').map((a) => a.json),
+            zurueck: anfragen.filter((a) => a.pfad.endsWith('/zurueckholen')).length });
+        """)
+        self.assertEqual(d["knoepfe"], [["2 Sitzungen aufräumen", False], ["1 Thread aufräumen", False],
+                                        ["Timer: nichts zu tun", True]])
+        self.assertEqual(d["text"], ["1 Eintrag aufgeräumt."])
+        self.assertEqual(d["geraeumt"], [{"was": "threads"}])
+        self.assertEqual(d["zurueck"], 1)
+
+
 class KanalFreigabenTest(OberflaecheTest):
     SERVER = r"""
       const frei = new Set();

@@ -79,6 +79,8 @@ def _eintrag(card: dict, iter_variants) -> dict:
     if iter_variants:
         try:
             for variant in iter_variants(card):
+                if variant.get("variant_id") == card.get("name"):
+                    continue        # ohne Styles nennt der Bot die Karte selbst
                 entry["varianten"].append({
                     "name": variant.get("variant_id"),
                     "anzeige": variant.get("display_name"),

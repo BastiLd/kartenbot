@@ -122,7 +122,8 @@ Einstellung `dashboard.url` sind entfallen.
 - **Live-Betrieb** (`web/app/betrieb.py`): Sitzungen, Threads, Timer,
   Handelsposten, Anfragen. Aufgeräumtes und gelöschte Angebote landen im
   Papierkorb. Eine Sitzung zu beenden ändert nur die Datenbank; ein Kampf, der
-  im Discord gerade läuft, läuft dort weiter.
+  im Discord gerade läuft, läuft dort weiter. Beim nächsten Zug trägt der Bot
+  die Sitzung wieder ein, auch wenn sie aufgeräumt wurde.
 - **Protokolle**: Bot-Log (`web/app/logparse.py`), Website, Infinitydust und
   der Verlauf des alten Dashboards.
 - **Spielerkarte** mit Kämpfen, Siegquote, Vorlieben, Missionen und Handel.
@@ -640,7 +641,7 @@ git log --oneline -5
 
 Erwartung: sauberer Stand, 730 Tests grün, `main` und
 `feature/web-dashboard` auf demselben Commit. Auf dem Branch
-`opus/durchsicht-und-fixes` sind es **1136 Tests**. Die `.venv` braucht
+`opus/durchsicht-und-fixes` sind es **1139 Tests**. Die `.venv` braucht
 dafür zusätzlich `pytest` und `web/requirements.txt`. Für die Tests der
 Oberfläche muss Node installiert sein, sonst werden sie übersprungen.
 

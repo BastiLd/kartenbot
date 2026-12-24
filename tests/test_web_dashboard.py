@@ -544,6 +544,14 @@ def test_katalog_zeigt_gespeicherte_angriffe(tmp_path, monkeypatch):
     assert aktuell["angriffe"][0]["schaden"] == karte["angriffe"][0]["schaden"]
 
 
+def test_nur_echte_styles_zaehlen_als_varianten():
+    """Sonst stünde jede Karte ohne Styles in der Vorschlagsliste doppelt."""
+    cards = _web_modul("cards")
+    styles = {k["name"]: [v["name"] for v in k["varianten"]] for k in cards.catalog()}
+    assert styles.pop("Iron-Man") == ["Standard_Iron-Man", "Alpha_Iron-Man"]
+    assert not any(styles.values())
+
+
 def test_ohne_aenderungen_ist_der_katalog_wie_vorher():
     cards = _web_modul("cards")
     assert cards.catalog({}) == cards.catalog()
