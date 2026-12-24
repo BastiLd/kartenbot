@@ -747,7 +747,7 @@ textarea { width: 100%; resize: vertical; }
 }
 /* Die Farben, die Discord fuer Knoepfe benutzt. */
 .dv-red     { background: #da373c; }
-.dv-blurple { background: #5865f2; }
+.dv-blue    { background: #5865f2; }
 .dv-green   { background: #248046; }
 .dv-grey, .dv-gray { background: #4e5058; }
 

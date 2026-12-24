@@ -724,7 +724,23 @@ def api_settings(_: auth.Caller = Depends(auth.require_login)):
 @app.post("/api/settings")
 def api_settings_save(body: SettingsBody, request: Request,
                       caller: auth.Caller = Depends(auth.require_login)):
+    neu = settings.geaendert(body.changes)
+    if any(key.startswith("net.") or key == "exec.mode" for key in neu):
+        if not netguard.allows(caller.tier, netguard.LAN):
+            raise HTTPException(
+                403, "Netzbereiche und die Art, wie Discord-Aktionen laufen, lassen sich nur "
+                     f"aus dem Heimnetz ändern. Du bist gerade über "
+                     f"{netguard.tier_label(caller.tier)} verbunden. Es wurde nichts gespeichert.")
+        auth.require_critical(caller)
     try:
+        settings.pruefe(neu)
+        fremd = netguard.ausserhalb(request, settings.teile(neu["net.lan"])) \
+            if "net.lan" in neu else []
+        if fremd:
+            raise HTTPException(
+                400, "Damit würdest du dich selbst aussperren: Deine Adresse "
+                     f"{', '.join(fremd)} liegt nicht in den neuen Heimnetz-Bereichen. "
+                     "Es wurde nichts gespeichert.")
         settings.set_many(body.changes)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

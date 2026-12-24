@@ -302,9 +302,14 @@ def guild_settings(guild_id: str | None = None) -> list[dict]:
     for row in schalter:
         flags[str(row["guild_id"])][row["feature_key"]] = bool(row["enabled"])
 
+    # guild_config bekommt erst eine Zeile, wenn dort etwas umgestellt wird. Ein
+    # Server mit freigegebenen Kanälen kann deshalb darin fehlen.
+    grunddaten = {str(row["guild_id"]): row for row in guilds}
+    for gid in (*nach_server, *sicht, *flags):
+        grunddaten.setdefault(gid, {})
+
     out = []
-    for row in guilds:
-        gid = str(row["guild_id"])
+    for gid, row in grunddaten.items():
         out.append({
             "guild_id": gid,
             "wartungsmodus": bool(row.get("maintenance_mode")),

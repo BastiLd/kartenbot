@@ -13,6 +13,7 @@ nicht jeder Aufrufer selbst tun muss.
 from __future__ import annotations
 
 import asyncio
+from urllib.parse import quote
 
 import httpx
 
@@ -195,7 +196,9 @@ async def channel_messages(channel_id: str, before: str | None = None, limit: in
 # Schreiben (nur im Modus "Direkt"; sonst macht das der Bot)
 # --------------------------------------------------------------------------
 def _reason(text: str) -> dict:
-    return {"X-Audit-Log-Reason": text[:400]}
+    # Kopfzeilen dürfen nur ASCII enthalten, Discord erwartet den Grund deshalb
+    # URL-kodiert. Erst kürzen, dann kodieren: Discords Grenze (512) zählt Zeichen.
+    return {"X-Audit-Log-Reason": quote(str(text or "")[:400], safe="", errors="replace")}
 
 
 async def add_role(guild_id: str, user_id: str, role_id: str, reason: str) -> None:

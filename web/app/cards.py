@@ -91,8 +91,9 @@ def _eintrag(card: dict, iter_variants) -> dict:
         try:
             for variant in iter_variants(card):
                 entry["varianten"].append({
-                    "name": variant.get("name") if isinstance(variant, dict) else str(variant),
-                    "nur_admin": bool(variant.get("admin_only")) if isinstance(variant, dict) else False,
+                    "name": variant.get("variant_id"),
+                    "anzeige": variant.get("display_name"),
+                    "nur_admin": bool(variant.get("admin_only")),
                 })
         except Exception:                                      # noqa: BLE001
             pass
@@ -128,6 +129,29 @@ def resolve(name: str) -> str | None:
         for variant in card["varianten"]:
             if str(variant["name"]).strip().lower() == wanted.lower():
                 return str(variant["name"])
+    return None
+
+
+def bestandsname(name: str) -> str:
+    """Der Name, unter dem der Bot eine Karte im Bestand führt.
+
+    Bei Karten mit Varianten ist das nicht der Grundname: „Iron-Man“ liegt als
+    „Standard_Iron-Man“ im Bestand. Dieselbe Umrechnung wie in services/user_data.py.
+    """
+    try:
+        from services.card_variants import normalize_owned_card_name  # type: ignore
+    except Exception:                                              # noqa: BLE001
+        return name
+    return normalize_owned_card_name(name)
+
+
+def alter_bestandsname(bestand: str) -> str | None:
+    """Der Grundname, unter dem dieselbe Karte früher verbucht wurde, falls er
+    vom heutigen Bestandsnamen abweicht."""
+    for card in catalog():
+        grundname = str(card["name"])
+        if grundname != bestand and bestandsname(grundname) == bestand:
+            return grundname
     return None
 
 

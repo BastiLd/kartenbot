@@ -9,8 +9,14 @@ on:
       - 'web/**'
       - 'karten.py'
       - 'items.py'
-      - 'services/card_variants.py'
+      - 'mission_enemies.py'
       - 'services/__init__.py'
+      - 'services/battle_types.py'
+      - 'services/card_variants.py'
+      - 'services/card_validation.py'
+      - 'services/card_testrun.py'
+      - 'services/lernen.py'
+      - 'simulation/**'
 
 jobs:
   build-and-push:

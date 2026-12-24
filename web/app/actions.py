@@ -9,6 +9,7 @@ Discord-Aktionen stehen NICHT hier — die laufen über die Auftragstabelle
 """
 from __future__ import annotations
 
+import sqlite3
 import time
 from datetime import datetime, timezone
 
@@ -115,6 +116,26 @@ def adjust_currency(*, currency: str, user_id, amount: int, remove: bool,
 # --------------------------------------------------------------------------
 # Karten
 # --------------------------------------------------------------------------
+def _alten_namen_zusammenlegen(con, uid: int, bestandsname: str) -> None:
+    """Einträge unter dem alten Grundnamen („Iron-Man“) dem richtigen zuschlagen.
+
+    Der Bot macht das für alle beim Start (services/db.py). Bis dahin ließen sich
+    solche Karten sonst nicht wegnehmen.
+    """
+    alt = cards.alter_bestandsname(bestandsname)
+    if not alt:
+        return
+    row = con.execute("SELECT anzahl FROM user_karten WHERE user_id = ? AND karten_name = ?",
+                      (uid, alt)).fetchone()
+    if not row:
+        return
+    con.execute(
+        "INSERT INTO user_karten (user_id, karten_name, anzahl) VALUES (?, ?, ?) "
+        "ON CONFLICT(user_id, karten_name) DO UPDATE SET anzahl = anzahl + excluded.anzahl",
+        (uid, bestandsname, int(row["anzahl"] or 0)))
+    con.execute("DELETE FROM user_karten WHERE user_id = ? AND karten_name = ?", (uid, alt))
+
+
 def adjust_card(*, user_id, card_name: str, amount: int, remove: bool) -> dict:
     uid = _check_user(user_id)
     wanted = _check_amount(amount)
@@ -124,8 +145,10 @@ def adjust_card(*, user_id, card_name: str, amount: int, remove: bool) -> dict:
             raise ActionError("Die Kartenliste des Bots lässt sich gerade nicht laden — "
                               "aus Sicherheitsgründen wird nichts verbucht.")
         raise ActionError(f"Die Karte „{card_name}“ gibt es nicht. Bitte aus der Liste wählen.")
+    resolved = cards.bestandsname(resolved)
 
     with database.write_connection() as con:
+        _alten_namen_zusammenlegen(con, uid, resolved)
         row = con.execute(
             "SELECT anzahl FROM user_karten WHERE user_id = ? AND karten_name = ?",
             (uid, resolved)).fetchone()
@@ -227,8 +250,13 @@ _USER_TABLES = (
     ("user_karten", "user_id"), ("user_teams", "user_id"), ("user_daily", "user_id"),
     ("user_infinitydust", "user_id"), ("user_units", "user_id"),
     ("user_card_buffs", "user_id"), ("user_seen_channels", "user_id"),
-    ("tradingpost", "seller_id"),
+    ("user_designs", "user_id"), ("user_design_wahl", "user_id"),
+    ("belohnungs_protokoll", "user_id"), ("level_rueckfragen", "user_id"),
+    ("invite_stats", "user_id"), ("tradingpost", "seller_id"),
 )
+# Bewusst NICHT dabei: invite_pending und invite_history. Daran erkennt der Bot,
+# dass ein Paar seine Einladung schon hatte. Wären sie weg, ließe sich dieselbe
+# Einladung ein zweites Mal bestätigen und noch einmal belohnen.
 
 
 def delete_player(user_id, *, actor: str = "") -> dict:
@@ -241,18 +269,23 @@ def delete_player(user_id, *, actor: str = "") -> dict:
     uid = _check_user(user_id)
     geloescht = {}
     with database.write_connection() as con:
-        gesichert = sicherung.sammle_zeilen(con, _USER_TABLES, uid)
+        # Alles in einer Transaktion, erst sichern, dann löschen: Scheitert ein
+        # Schritt, bleibt alles, wie es war. IMMEDIATE sperrt vor dem Einsammeln,
+        # sonst könnte der Bot dazwischen etwas buchen, das ungesichert verschwindet.
+        con.execute("BEGIN IMMEDIATE")
+        papierkorb_id = sicherung.lege_ab(
+            art="spieler-geloescht",
+            titel=f"Spielerdaten von {uid} gelöscht",
+            betrifft=str(uid), daten=sicherung.sammle_zeilen(con, _USER_TABLES, uid),
+            actor=actor, con=con)
         for table, column in _USER_TABLES:
             try:
                 cursor = con.execute(f"DELETE FROM {table} WHERE {column} = ?", (uid,))
                 geloescht[table] = cursor.rowcount
-            except Exception:                                       # noqa: BLE001
+            except sqlite3.OperationalError as exc:
+                if not sicherung.tabelle_fehlt(exc):
+                    raise
                 geloescht[table] = 0
-
-    papierkorb_id = sicherung.lege_ab(
-        art="spieler-geloescht",
-        titel=f"Spielerdaten von {uid} gelöscht",
-        betrifft=str(uid), daten=gesichert, actor=actor)
 
     return {"user_id": str(uid), "geloescht": geloescht,
             "gesamt": sum(v for v in geloescht.values() if v > 0),

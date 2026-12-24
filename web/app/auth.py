@@ -53,7 +53,8 @@ def _decode(token: str | None) -> dict | None:
         raw = base64.urlsafe_b64decode(body + padding)
     except (ValueError, TypeError):
         return None
-    if not hmac.compare_digest(_sign(raw), signature):
+    # Als Bytes vergleichen: Bei Umlauten im (gefälschten) Cookie bricht compare_digest ab.
+    if not hmac.compare_digest(_sign(raw).encode(), signature.encode("utf-8", "surrogatepass")):
         return None
     try:
         data = json.loads(raw)
@@ -94,7 +95,9 @@ def password_configured() -> bool:
 def check_password(candidate: str) -> bool:
     if not config.WEB_PASSWORD:
         return False
-    return hmac.compare_digest(str(candidate or ""), config.WEB_PASSWORD)
+    # Als Bytes vergleichen: Bei Text mit Umlauten bricht compare_digest ab.
+    return hmac.compare_digest(str(candidate or "").encode("utf-8", "surrogatepass"),
+                               config.WEB_PASSWORD.encode("utf-8", "surrogatepass"))
 
 
 # --------------------------------------------------------------------------
@@ -218,7 +221,7 @@ def require_critical(caller: Caller = Depends(require_login)) -> Caller:
             403,
             "Diese Aktion ist absichtlich auf dein Heimnetz beschränkt. "
             f"Du bist gerade über {netguard.tier_label(caller.tier)} verbunden. "
-            "Die erlaubten Netzbereiche kannst du in den Einstellungen ändern.",
+            "Die erlaubten Netzbereiche kannst du aus dem Heimnetz in den Einstellungen ändern.",
         )
     if discord_configured() and not (caller.discord_id and owner_matches(caller.discord_id)):
         raise HTTPException(403, "Diese Aktion darf nur der eingetragene Besitzer ausführen.")

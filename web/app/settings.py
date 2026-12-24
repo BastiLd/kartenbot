@@ -6,6 +6,7 @@ Einstellungsseite direkt daraus, damit Code und Anzeige nie auseinanderlaufen.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 from datetime import datetime, timezone
 
@@ -122,16 +123,43 @@ def get_bool(key: str) -> bool:
     return str(get(key)).strip().lower() in ("1", "true", "ja", "an", "yes", "on")
 
 
+def teile(raw: str) -> list[str]:
+    return [p.strip() for p in raw.replace("\n", ",").split(",") if p.strip()]
+
+
 def get_list(key: str) -> list[str]:
-    raw = get(key)
-    parts = raw.replace("\n", ",").split(",")
-    return [p.strip() for p in parts if p.strip()]
+    return teile(get(key))
+
+
+def geaendert(changes: dict[str, str]) -> dict[str, str]:
+    """Nur die Werte, die sich wirklich ändern. Die Oberfläche schickt beim
+    Speichern immer alle Felder mit, auch die unveränderten."""
+    aktuell = get_all()
+    return {key: value for key, value in changes.items() if str(value) != aktuell.get(key)}
+
+
+def pruefe(changes: dict[str, str]) -> None:
+    """Netzbereiche und Ausführungsart prüfen. netguard.py überspringt unlesbare
+    Bereiche still — ein Tippfehler würde also unbemerkt jemanden aussperren."""
+    for key in ("net.lan", "net.vpn"):
+        for bereich in teile(str(changes.get(key, ""))):
+            try:
+                ipaddress.ip_network(bereich, strict=False)
+            except ValueError:
+                raise ValueError(
+                    f"„{bereich}“ ist kein gültiger Netzbereich (Feld „{DEFINITIONS[key][3]}“). "
+                    "Richtig wäre zum Beispiel 192.168.68.0/24. Es wurde nichts gespeichert."
+                ) from None
+    if changes.get("exec.mode", "job") not in ("job", "direct"):
+        raise ValueError(f"Bei „{DEFINITIONS['exec.mode'][3]}“ geht nur job oder direct. "
+                         "Es wurde nichts gespeichert.")
 
 
 def set_many(changes: dict[str, str]) -> dict[str, str]:
     unknown = [k for k in changes if k not in DEFINITIONS]
     if unknown:
         raise ValueError("Unbekannte Einstellung: " + ", ".join(sorted(unknown)))
+    pruefe(geaendert(changes))
     now = _now()
     with database.write_connection() as con:
         for key, value in changes.items():

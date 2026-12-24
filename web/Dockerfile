@@ -20,14 +20,20 @@ COPY web/app /app/web/app
 COPY web/static /app/web/static
 COPY web/VERSION /app/web/VERSION
 
-# Nur die Bot-Module, die für die Kartenprüfung gebraucht werden.
+# Nur die Bot-Module, die das Backend wirklich importiert, samt allem, was diese
+# selbst brauchen: Kartenprüfung, Auswahl für den Testlauf (card_testrun) und
+# Lernen (lernen). Beide holen sich Teile aus simulation/. Kommt hier etwas dazu,
+# gehört es auch in die Auslöser von .github/workflows/web-image.yml;
+# tests/test_web_server_fixes.py prüft beides.
 #
 # mission_enemies.py gehört dazu: Ohne die Datei bleibt der Bereich
 # „Schurken" leer und meldet, der Bot-Ordner sei nicht eingebunden — was nach
 # einem Fehler in der Einbindung aussieht, aber keiner ist. Eingebunden wird
 # der Ordner für die Datenbank, nicht für den Programmcode.
 COPY karten.py items.py mission_enemies.py /app/
-COPY services/__init__.py services/card_variants.py services/card_validation.py /app/services/
+COPY services/__init__.py services/battle_types.py services/card_variants.py \
+     services/card_validation.py services/card_testrun.py services/lernen.py /app/services/
+COPY simulation /app/simulation
 
 ENV KARTENBOT_DB_PATH=/data/kartenbot.db \
     KARTENBOT_LOG_PATH=/data/bot.log \

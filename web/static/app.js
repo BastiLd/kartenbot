@@ -13,7 +13,7 @@
    aktualisiert. Siehe zeigeVersion() ganz unten.
 
    Beim Ausliefern mit web/VERSION gleichziehen. */
-const OBERFLAECHE_VERSION = '1.5.0';
+const OBERFLAECHE_VERSION = '1.5.1';
 
 /* ------------------------------------------------------------- Werkzeuge -- */
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -71,7 +71,11 @@ async function api(pfad, optionen = {}) {
   }
   if (antwort.status === 401) {
     zeigeAnmeldung();
-    throw new Error('Die Sitzung ist abgelaufen. Bitte neu anmelden.');
+    // Bei der Anmeldung selbst weiss der Server besser, was los war
+    // ("Falsches Passwort.") - dort kommt unten seine Meldung durch.
+    if (!String(pfad).startsWith('/api/auth/')) {
+      throw new Error('Die Sitzung ist abgelaufen. Bitte neu anmelden.');
+    }
   }
   const text = await antwort.text();
   let daten = null;
@@ -128,7 +132,7 @@ function dialog({ titel, inhalt, knoepfe = [], breit = false }) {
 function schliesseDialog() { $('#modal').hidden = true; }
 
 /** Sicherheitsabfrage mit Vorschau: erst zeigen, was passiert, dann fragen. */
-function bestaetige({ titel, vorschau, warnung, knopfText = 'Ja, ausführen', gefahr = true }) {
+function bestaetige({ titel, vorschau = '', warnung, knopfText = 'Ja, ausführen', gefahr = true }) {
   return new Promise((aufloesen) => {
     dialog({
       titel,
@@ -332,6 +336,8 @@ function bindeNamensvorschlaege(wurzel) {
     let treffer = [];
     let aktiv = -1;
     let warten = null;
+    let suchlauf = 0;          // nur die neueste Suche darf die Liste zeigen
+    let waehltGerade = false;
 
     const zu = () => {
       liste.hidden = true;
@@ -361,21 +367,30 @@ function bindeNamensvorschlaege(wurzel) {
       eingabe.value = t.name;
       if (t.id) eingabe.dataset.id = t.id; else delete eingabe.dataset.id;
       if (art === 'person' && t.id) merkeNamen({ [t.id]: t.name });
+      clearTimeout(warten);
+      suchlauf++;
       zu();
       // Suchfelder filtern eine Liste darunter - die muss jetzt nachziehen.
+      // Der eigene Handler unten wuerde dabei die eben gesetzte ID loeschen.
+      waehltGerade = true;
       eingabe.dispatchEvent(new Event('input', { bubbles: true }));
+      waehltGerade = false;
       eingabe.dispatchEvent(new Event('change', { bubbles: true }));
     };
 
     const suche = async (text) => {
+      const meiner = ++suchlauf;
       try {
-        treffer = await QUELLEN[art](text);
+        const gefunden = await QUELLEN[art](text);
+        if (meiner !== suchlauf) return;
+        treffer = gefunden;
         aktiv = -1;
         zeichneListe();
       } catch { zu(); }
     };
 
     eingabe.addEventListener('input', () => {
+      if (waehltGerade) return;
       delete eingabe.dataset.id;
       const text = eingabe.value.trim();
       clearTimeout(warten);
@@ -606,7 +621,11 @@ function leer(text, icon = '📭') {
 RENDER.spieler = async (ziel) => {
   const [d, karten] = await Promise.all([api('/api/players'), ladeKarten()]);
   merkeNamen(d.namen);
-  setzeQuelle('karte', karten.map((k) => ({ name: k.name, unter: k.seltenheit || '' })));
+  // Auch die einzelnen Styles (Iron-Man) vorschlagen, sonst weiß niemand, wie sie heißen.
+  setzeQuelle('karte', karten.flatMap((k) => [
+    { name: k.name, unter: k.seltenheit || '' },
+    ...(k.varianten || []).map((v) => ({ name: v.name, unter: v.nur_admin ? 'nur über Admins' : v.anzeige || 'Style' })),
+  ]));
 
   ziel.innerHTML = `
     <div class="panel">
@@ -810,11 +829,14 @@ RENDER.spieler = async (ziel) => {
       // nur eine Schreibverbindung, und bei einem Fehler ist so klar, wo.
       const gelungen = [];
       const misslungen = [];
+      const zurueck = [];      // je Person: was "Rückgängig" zurückbucht
       let antwort = null;
       for (const id of ziele) {
         try {
           antwort = await api(pfad, { json: { ...koerper, user_id: id } });
           gelungen.push(id);
+          const buchungen = gegenbuchungen(pfad, koerper, antwort);
+          if (buchungen.length) zurueck.push(buchungen);
         } catch (e) {
           misslungen.push({ id, grund: e.message });
         }
@@ -828,18 +850,14 @@ RENDER.spieler = async (ziel) => {
         ? erfolgstext(was, antwort, entfernen)
         : `${esc(beschreibung)} ${entfernen ? 'abgezogen von' : 'gegeben an'} `
           + `${gelungen.length} von ${ziele.length} Personen.`;
-      toast(text, misslungen.length ? 'bad' : 'ok', {
+      // Wurde nichts gebucht, gibt es auch nichts zurückzunehmen.
+      toast(text, misslungen.length ? 'bad' : 'ok', zurueck.length ? {
         label: 'Rückgängig',
         run: async () => {
-          // Nur das zurücknehmen, was wirklich gebucht wurde.
-          for (const id of gelungen) {
-            try { await api(pfad, { json: { ...koerper, user_id: id, remove: !entfernen } }); }
-            catch (e) { fehler(e); }
-          }
-          toast(`Zurückgenommen (${gelungen.length}).`, 'ok');
+          await nimmZurueck(zurueck);
           zeigeSpieler();
         },
-      });
+      } : null);
       if (misslungen.length) {
         toast(`${misslungen.length} fehlgeschlagen: ${esc(misslungen[0].grund)}`, 'bad');
       }
@@ -852,8 +870,51 @@ RENDER.spieler = async (ziel) => {
   $('#aktNehmen', ziel).addEventListener('click', () => fuehreAus(true));
 };
 
+/* Was "Rückgängig" für eine Person zurückbuchen muss: genau das, was laut
+   Antwort wirklich gebucht wurde. Beim Wegnehmen ist das oft weniger als
+   verlangt, bei einer Seltenheit zählt jede Karte für sich. */
+function gegenbuchungen(pfad, koerper, antwort) {
+  const remove = !koerper.remove;
+  if (antwort.einzeln) {
+    return antwort.einzeln.filter((e) => e.gebucht > 0).map((e) => ({
+      pfad: '/api/actions/card',
+      json: { user_id: e.user_id, card_name: e.karte, amount: e.gebucht, remove },
+    }));
+  }
+  if (!(antwort.gebucht > 0)) return [];
+  return [{ pfad, json: { ...koerper, user_id: antwort.user_id, amount: antwort.gebucht, remove } }];
+}
+
+/* Bucht zurück, eine Liste von Gegenbuchungen je Person. Was nicht klappt,
+   wird gemeldet - der Rest läuft trotzdem weiter. */
+async function nimmZurueck(personen) {
+  let ganz = 0;
+  let grund = '';
+  for (const buchungen of personen) {
+    let vollstaendig = true;
+    for (const b of buchungen) {
+      try {
+        const antwort = await api(b.pfad, { json: b.json });
+        if (antwort.gebucht < b.json.amount) {
+          vollstaendig = false;
+          grund = grund || antwort.hinweis || 'Es war weniger vorhanden.';
+        }
+      } catch (e) {
+        vollstaendig = false;
+        grund = grund || e.message;
+      }
+    }
+    if (vollstaendig) ganz++;
+  }
+  if (ganz === personen.length) toast(`Zurückgenommen (${ganz}).`, 'ok');
+  else toast(`Nur bei ${ganz} von ${personen.length} vollständig zurückgenommen: ${grund}`, 'bad');
+}
+
 function erfolgstext(was, antwort, entfernen) {
-  if (was === 'gruppe') return `${antwort.karten} Karten ${entfernen ? 'entfernt' : 'vergeben'}.`;
+  if (was === 'gruppe') {
+    const n = antwort.einzeln.filter((e) => e.gebucht > 0).length;
+    return `${n} ${n === 1 ? 'Karte' : 'Karten'} ${entfernen ? 'entfernt' : 'vergeben'}.`;
+  }
   if (was === 'karte') return `${antwort.gebucht}× „${antwort.karte}“ ${entfernen ? 'entfernt' : 'vergeben'}.`;
   return `${num(antwort.gebucht)} ${antwort.waehrung} ${entfernen ? 'abgezogen' : 'gutgeschrieben'}` +
     ` (neuer Stand: ${num(antwort.nachher)}).`;
@@ -905,7 +966,21 @@ async function ladeKarten() {
 /* Zwei Ansichten: die Liste wie bisher, und Kacheln zum Stoebern. Ein Klick
    auf eine Kachel oeffnet die Karte gross - dort wird auch bearbeitet. */
 
-const KNOPFFARBEN = { red: 'Rot', blurple: 'Blau', green: 'Grün', grey: 'Grau' };
+const KNOPFFARBEN = { red: 'Rot', blue: 'Blau', green: 'Grün', grey: 'Grau' };
+
+/* In den Karten stehen mehrere Schreibweisen für dieselbe Farbe. Der Bot
+   versteht sie alle, die Seite zeigt nur die vier oben. */
+const FARB_ALIASE = {
+  danger: 'red', rot: 'red',
+  primary: 'blue', blurple: 'blue', blau: 'blue',
+  success: 'green', 'grün': 'green', gruen: 'green',
+  secondary: 'grey', gray: 'grey', grau: 'grey',
+};
+
+function knopfFarbe(wert) {
+  const w = String(wert || '').trim().toLowerCase();
+  return FARB_ALIASE[w] || (KNOPFFARBEN[w] ? w : 'grey');
+}
 
 /* Der Umschalter ganz oben: gruen die Helden, rot die Schurken.
    Zwei Welten, dieselbe Engine - beide lassen sich testen. */
@@ -1171,7 +1246,7 @@ async function zeichneEinzelschurke(ziel, g) {
         <button class="btn primary gross" id="sTestlauf">⚔ Testlauf starten</button>
       </div>
       <div id="tlStatus"></div>
-      <div id="tlErgebnis">${testlaufErgebnis(letzterBrauchbarerLauf(laeufe))}</div>
+      <div id="tlErgebnis" data-karte="${esc(g.name)}">${testlaufErgebnis(letzterBrauchbarerLauf(laeufe))}</div>
     </div>
 
     <div class="panel">
@@ -1253,7 +1328,7 @@ async function zeichneEinzelkarte(ziel, k, aenderung, seltenheiten) {
       </div>
       <div id="tlStatus"></div>
       <div id="kkErgebnis"></div>
-      <div id="tlErgebnis">${testlaufErgebnis(letzterBrauchbarerLauf(laeufe))}</div>
+      <div id="tlErgebnis" data-karte="${esc(k.name)}">${testlaufErgebnis(letzterBrauchbarerLauf(laeufe))}</div>
     </div>
 
     <div class="panel">
@@ -1311,7 +1386,7 @@ async function zeichneEinzelkarte(ziel, k, aenderung, seltenheiten) {
             <div class="form-row" style="margin-top:10px">
               <label class="field"><span>Knopffarbe</span>
                 <select data-a="button_style">${Object.entries(KNOPFFARBEN).map(([w, t]) =>
-                  `<option value="${w}" ${w === a.knopf ? 'selected' : ''}>${t}</option>`).join('')}
+                  `<option value="${w}" ${w === knopfFarbe(a.knopf) ? 'selected' : ''}>${t}</option>`).join('')}
                 </select></label>
               <label class="field"><span>Standardangriff</span>
                 <select data-a="is_standard_attack">
@@ -1365,10 +1440,13 @@ async function zeichneEinzelkarte(ziel, k, aenderung, seltenheiten) {
     $$('[data-feld]', ziel).forEach((f) => { aenderungen[f.dataset.feld] = f.value; });
     aenderungen.attacks = $$('[data-angriff]', ziel).map((block) => {
       const eintrag = {};
+      const knopfVorher = k.angriffe[Number(block.dataset.angriff)].knopf;
       $$('[data-a]', block).forEach((f) => {
         const feld = f.dataset.a;
         if (feld === 'is_standard_attack') eintrag[feld] = f.value === '1';
         else if (feld === 'damage') eintrag[feld] = schadenAusText(f.value);
+        // Gleiche Farbe wie vorher: die gespeicherte Schreibweise behalten.
+        else if (feld === 'button_style' && f.value === knopfFarbe(knopfVorher)) eintrag[feld] = knopfVorher;
         else eintrag[feld] = f.value;
       });
       return eintrag;
@@ -1457,7 +1535,7 @@ function zeigeVorschau(k) {
       </div>
       <div class="dv-knoepfe">
         ${k.angriffe.map((a) => `
-          <span class="dv-knopf dv-${esc(a.knopf || 'grey')}">${esc(a.name)}</span>`).join('')}
+          <span class="dv-knopf dv-${knopfFarbe(a.knopf)}">${esc(a.name)}</span>`).join('')}
       </div>
       <p class="hint" style="margin-top:12px">Die Knöpfe zeigen die eingestellten Farben.
         Im Kampf steht der Standardangriff oben links.</p>`,
@@ -1577,6 +1655,16 @@ function durchgaengeVon(lauf) {
   return e.durchgaenge || (e.paarungen ? [e] : []);
 }
 
+/* Nur das Ergebnisfeld neu laden, nicht die ganze Karte: Daneben stehen
+   vielleicht Eingaben, die noch nicht gespeichert sind. */
+async function ladeTestlaufErgebnis(karte = null) {
+  const feld = $('#tlErgebnis');
+  if (!feld || (karte && feld.dataset.karte !== karte)) return;
+  const d = await api(`/api/karten/${encodeURIComponent(feld.dataset.karte)}/testlaeufe`);
+  feld.innerHTML = testlaufErgebnis(letzterBrauchbarerLauf(d.laeufe));
+  bindeBeurteilen(feld);
+}
+
 /* Den Knopf „Von der KI beurteilen lassen" scharf machen.
    Steht in beiden Einzelansichten - Helden wie Schurken. */
 function bindeBeurteilen(ziel) {
@@ -1590,7 +1678,7 @@ function bindeBeurteilen(ziel) {
       await api(`/api/karten/testlaeufe/${knopf.dataset.beurteilen}/beurteilen`,
                 { method: 'POST' });
       toast('Die Beurteilung ist da.', 'ok');
-      zeichne('karten');
+      await ladeTestlaufErgebnis();
     } catch (e) {
       fehler(e);
       knopf.disabled = false;
@@ -1986,6 +2074,7 @@ RENDER.rollen = async (ziel) => {
         <button class="btn primary" id="rLos">Ausführen</button>
       </div>
       <div id="rErgebnis" style="margin-top:16px"></div>
+      <div id="rStatus" style="margin-top:12px"></div>
     </div>
 
     <div class="grid cols-2">
@@ -2063,10 +2152,14 @@ RENDER.rollen = async (ziel) => {
 
   const zeigeErgebnis = (d) => {
     const z = d.zusammenfassung;
+    // Nur im Modus „Direkt“: Dort meldet Discord sofort, was geklappt hat.
+    const offen = d.fehlgeschlagen || [];
+    const anzahl = d.ausgefuehrt === undefined ? z.aenderungen : `${d.ausgefuehrt} von ${z.aenderungen}`;
     $('#rErgebnis', ziel).innerHTML = `
-      <div class="notice ${d.trockenlauf ? '' : 'ok'}">
+      <div class="notice ${d.trockenlauf ? '' : offen.length ? 'warn' : 'ok'}">
         <strong>${d.trockenlauf ? 'Vorschau — es wurde nichts verändert.' : 'Ausgeführt.'}</strong><br>
-        ${z.aenderungen} Änderung(en) bei ${z.mitglieder} Mitglied(ern) und ${z.rollen} Rolle(n).
+        ${anzahl} Änderung(en) bei ${z.mitglieder} Mitglied(ern) und ${z.rollen} Rolle(n).
+        ${nichtGeklapptText(offen)}
         ${z.ohne_wirkung ? `<br>${z.ohne_wirkung} ohne Wirkung (schon im Zielzustand).` : ''}
         ${d.auftrag ? `<br>Auftrag ${d.auftrag.id} läuft — der Fortschritt erscheint gleich.` : ''}
         ${d.hinweis ? `<br>${esc(d.hinweis)}` : ''}
@@ -2080,7 +2173,8 @@ RENDER.rollen = async (ziel) => {
         ${d.vorschau.slice(0, 200).map((v) => `<tr><td>${esc(v.name)}</td><td>${esc(v.role_name)}</td>
           <td>${zustandsText(v.zustand)}</td></tr>`).join('')}
         </tbody></table></div>` : ''}`;
-    if (d.auftrag) beobachteAuftrag(d.auftrag.id);
+    if (offen.length) meldeNichtGeklappt(offen);
+    if (d.auftrag) beobachteAuftrag(d.auftrag.id, $('#rStatus', ziel));
   };
 
   $('#rProbe', ziel).addEventListener('click', async () => {
@@ -2329,26 +2423,53 @@ RENDER.analyse = async (ziel) => {
   if (offen) beobachteAuftrag(offen.id, $('#scanStatus', ziel));
 };
 
+/* Einzelne Rollen, die der Bot trotz fertigem Auftrag nicht setzen konnte. */
+function nichtGeklappt(job) {
+  const r = (job.kind === 'role.apply' && job.result) || {};
+  return [...(r.nicht_erlaubt || []), ...(r.fehlgeschlagen || [])];
+}
+
+function nichtGeklapptText(offen) {
+  if (!offen.length) return '';
+  const zeilen = offen.slice(0, 50).map((o) => `• ${esc(o.name || STATE.namen[o.user_id] || o.user_id)},
+    Rolle ${rollenName(o.role_id)}: ${esc(o.grund)}`);
+  if (offen.length > 50) zeilen.push(`… und ${offen.length - 50} weitere`);
+  return `<br><strong>Nicht geklappt (${offen.length}):</strong><br>${zeilen.join('<br>')}`;
+}
+
+function meldeNichtGeklappt(offen) {
+  toast(`Nicht alles hat geklappt (${offen.length}): ${offen[0].grund}`, 'bad');
+}
+
 /* Fortschritt eines Auftrags verfolgen. */
 function beobachteAuftrag(id, box) {
-  const ziel = box || $('#scanStatus') || null;
+  const ziel = box || null;
   if (STATE.jobTimer) clearInterval(STATE.jobTimer);
 
   const tick = async () => {
     let job;
     try { job = await api(`/api/jobs/${id}`); }
-    catch (_) { clearInterval(STATE.jobTimer); return; }
+    catch (e) {
+      if (STATE.jobTimer !== timer) return;
+      beende();
+      fehler(e);
+      return;
+    }
+    // Inzwischen beendet oder von einem anderen Auftrag abgeloest.
+    if (STATE.jobTimer !== timer) return;
 
+    const fertig = ['done', 'failed', 'cancelled'].includes(job.status);
+    const offen = nichtGeklappt(job);
     if (ziel) {
-      const fertig = ['done', 'failed', 'cancelled'].includes(job.status);
       ziel.innerHTML = `
-        <div class="notice ${job.status === 'failed' ? 'bad' : job.status === 'done' ? 'ok' : ''}">
+        <div class="notice ${job.status === 'failed' ? 'bad' : offen.length ? 'warn' : job.status === 'done' ? 'ok' : ''}">
           <strong>${esc(job.kind_label)}</strong> — ${esc(zustandName(job.status))}
           ${job.stage ? `<br><span class="muted">${esc(job.stage)}</span>` : ''}
           ${job.total ? `<div class="progress" style="margin-top:10px">
             <i style="width:${job.percent || 0}%"></i></div>
             <span class="muted" style="font-size:.8rem">${job.progress} von ${job.total}</span>` : ''}
           ${job.error ? `<br>${esc(job.error)}` : ''}
+          ${nichtGeklapptText(offen)}
           ${!fertig ? `<div style="margin-top:10px">
             <button class="btn sm danger" id="jobStop">Abbrechen</button></div>` : ''}
         </div>`;
@@ -2359,32 +2480,39 @@ function beobachteAuftrag(id, box) {
           catch (e) { fehler(e); }
         });
       }
-      if (fertig) {
-        clearInterval(STATE.jobTimer);
-        STATE.jobTimer = null;
-        if (job.status === 'done') {
-          toast('Auftrag fertig.', 'ok');
-          if (STATE.tab === 'analyse') zeichne('analyse', { leise: true });
-        }
-        // Nach einem Testlauf die Karte neu zeichnen - dann steht das Ergebnis
-        // dort, wo eben noch der Fortschritt war. Auch nach einem Abbruch,
-        // denn auch der hinterlaesst ein Teilergebnis.
-        if (STATE.tab === 'karten' && job.kind === 'cards.testlauf'
-            && ['done', 'cancelled'].includes(job.status)) {
-          zeichne('karten', { leise: true });
-        }
-        // Der Kontrollkampf hinterlaesst kein gespeichertes Ergebnis wie der
-        // Testlauf - sein Protokoll steckt im Auftrag selbst. Also von dort
-        // anzeigen, statt die Seite neu zu zeichnen.
-        if (job.kind === 'cards.kikampf' && job.status === 'done' && job.result) {
-          const kk = $('#kkErgebnis');
-          if (kk) kk.innerHTML = kiKampfErgebnis(job.result);
-        }
-      }
+    }
+    if (!fertig) return;
+
+    beende();
+    if (job.status === 'failed') {
+      toast(`„${job.kind_label}“ fehlgeschlagen: ${job.error || 'ohne Angabe eines Grundes'}`, 'bad');
+    } else if (offen.length) {
+      meldeNichtGeklappt(offen);
+    } else if (job.status === 'done') {
+      toast('Auftrag fertig.', 'ok');
+    }
+    if (STATE.tab === 'analyse' && job.kind === 'scan.history' && job.status === 'done') {
+      zeichne('analyse', { leise: true });
+    }
+    // Nach einem Testlauf das Ergebnis nachladen. Auch nach einem Abbruch,
+    // denn auch der hinterlaesst ein Teilergebnis.
+    if (STATE.tab === 'karten' && job.kind === 'cards.testlauf'
+        && ['done', 'cancelled'].includes(job.status)) {
+      ladeTestlaufErgebnis((job.payload || {}).karte).catch(fehler);
+    }
+    // Der Kontrollkampf hinterlaesst kein gespeichertes Ergebnis wie der
+    // Testlauf - sein Protokoll steckt im Auftrag selbst. Also von dort
+    // anzeigen, statt die Seite neu zu zeichnen.
+    if (job.kind === 'cards.kikampf' && job.status === 'done' && job.result) {
+      const kk = $('#kkErgebnis');
+      if (kk) kk.innerHTML = kiKampfErgebnis(job.result);
     }
   };
+
+  const timer = setInterval(tick, 2500);
+  const beende = () => { clearInterval(timer); STATE.jobTimer = null; };
+  STATE.jobTimer = timer;
   tick();
-  STATE.jobTimer = setInterval(tick, 2500);
 }
 
 function zustandName(status) {
@@ -2412,8 +2540,8 @@ RENDER.steuerung = async (ziel) => {
         <p class="muted">Wo der Bot auf Befehle antwortet. ${frei.size
           ? `Zurzeit <strong>${frei.size}</strong> ${frei.size === 1 ? 'Kanal' : 'Kanäle'} freigegeben —
              überall sonst bleibt er still.`
-          : '<strong>Zurzeit ist nichts eingeschränkt</strong>, der Bot antwortet in jedem Kanal. '
-            + 'Sobald du den ersten Kanal freigibst, gilt nur noch dieser.'}</p></div>
+          : '<strong>Zurzeit ist kein Kanal freigegeben</strong>, der Bot antwortet auf diesem Server nirgends. '
+            + 'Gib mindestens einen Kanal frei, damit er Befehle annimmt.'}</p></div>
       ${kanaele.length ? `
         <div class="pick-list" id="kanalListe">
           ${kanaele.map((c) => `
@@ -2444,7 +2572,7 @@ RENDER.steuerung = async (ziel) => {
             </div>
             <p style="margin-top:10px">Freigegebene Kanäle: ${s.erlaubte_kanaele.length
               ? s.erlaubte_kanaele.map((c) => `<span class="tag">#${esc(kanalName(c))}</span>`).join(' ')
-              : '<em>keine — der Bot antwortet dort überall</em>'}</p>
+              : '<em>keine — der Bot antwortet dort nirgends</em>'}</p>
           </div>
         </details>`).join('') : leer('Für keinen Server sind bisher Einstellungen gespeichert.')}
     </div>
@@ -2544,6 +2672,20 @@ RENDER.steuerung = async (ziel) => {
   $$('.kPick', ziel).forEach((box) => box.addEventListener('change', async () => {
     const name = box.closest('.pick').querySelector('strong').textContent;
     const vorher = !box.checked;
+    if (vorher && !$$('.kPick:checked', ziel).length) {
+      // Das Häkchen bleibt bis zur Antwort stehen, denn der Dialog lässt sich
+      // auch mit Escape schließen.
+      box.checked = true;
+      const ok = await bestaetige({
+        titel: 'Letzten Kanal sperren?',
+        warnung: 'Danach ist kein Kanal dieser Liste mehr freigegeben. '
+          + 'Der Bot antwortet dann nirgends mehr, auch nicht auf Befehle.',
+        vorschau: `<p>Gesperrt wird <strong>${esc(name)}</strong>. Du kannst jederzeit wieder einen Kanal freigeben.</p>`,
+        knopfText: 'Ja, sperren',
+      });
+      if (!ok) return;
+      box.checked = false;
+    }
     try {
       await api('/api/actions/channel',
                 { json: { guild_id: gid, channel_id: box.value, allow: box.checked } });

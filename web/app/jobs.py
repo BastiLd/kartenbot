@@ -84,12 +84,17 @@ def active(guild_id: str | None = None) -> list[dict]:
 
 
 def request_cancel(job_id: int) -> bool:
+    """Abbrechen. Wartet der Auftrag noch, ist er damit sofort erledigt; läuft er
+    schon, wird der Bot nur gebeten aufzuhören."""
     placeholders = ",".join("?" for _ in schema.JOB_FINAL_STATES)
+    now = _now()
     with database.write_connection() as con:
         cursor = con.execute(
-            f"UPDATE web_jobs SET cancel_requested = 1, updated_at = ? "
+            f"UPDATE web_jobs SET cancel_requested = 1, updated_at = ?, "
+            f"finished_at = CASE WHEN status = 'pending' THEN ? ELSE finished_at END, "
+            f"status = CASE WHEN status = 'pending' THEN 'cancelled' ELSE status END "
             f"WHERE id = ? AND status NOT IN ({placeholders})",
-            (_now(), int(job_id), *schema.JOB_FINAL_STATES),
+            (now, now, int(job_id), *schema.JOB_FINAL_STATES),
         )
         return cursor.rowcount > 0
 

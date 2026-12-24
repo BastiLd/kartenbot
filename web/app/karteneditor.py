@@ -34,7 +34,9 @@ ANGRIFF_FELDER = ("name", "info", "damage", "cooldown_turns", "heal",
                   "self_damage", "multi_hit", "button_style", "lifesteal_ratio",
                   "is_standard_attack", "effects")
 
-KNOEPFE = ("red", "blurple", "green", "grey", "gray")
+# Dieselben vier Werte wie KNOPFFARBEN in web/static/app.js. Sie müssen auch in
+# ALLOWED_BUTTON_STYLES (services/card_validation.py) stehen.
+KNOEPFE = ("red", "blue", "green", "grey")
 
 GRENZEN = {
     "hp": (1, 10000),
@@ -140,7 +142,9 @@ def _pruefe_angriffe(name: str, neue_angriffe: list) -> list:
             elif feld == "is_standard_attack":
                 angriff[feld] = bool(wert)
             elif feld == "button_style":
-                if wert not in KNOEPFE:
+                # Die Karten nutzen auch andere Schreibweisen (primary). Bleibt eine davon
+                # unverändert, ist das in Ordnung; _abnehmen() prüft sie trotzdem.
+                if wert not in KNOEPFE and wert != alt.get("button_style"):
                     raise EditorFehler(f"Angriff {index}: Knopffarbe „{wert}“ gibt es nicht. "
                                        f"Möglich: {', '.join(KNOEPFE)}")
                 angriff[feld] = wert

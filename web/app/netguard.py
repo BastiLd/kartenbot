@@ -55,11 +55,26 @@ def _classify(ip, lan_nets, vpn_nets) -> str:
     mapped = getattr(ip, "ipv4_mapped", None)
     if mapped is not None:
         ip = mapped
-    if any(ip in net for net in lan_nets):
+    # Der Rechner, auf dem die Seite läuft, kommt immer hinein. Sonst ließe sich
+    # ein falscher Netzbereich nur noch direkt in der Datenbank reparieren.
+    if ip.is_loopback or any(ip in net for net in lan_nets):
         return LAN
     if any(ip in net for net in vpn_nets):
         return VPN
     return EXTERN
+
+
+def ausserhalb(request: Request, lan: list[str]) -> list[str]:
+    """Welche Adressen dieser Anfrage lägen mit den Bereichen ``lan`` nicht mehr
+    im Heimnetz? Leer heißt: Der Aufrufer käme weiterhin hinein."""
+    from . import config
+
+    lan_nets = _networks(lan or config.TRUSTED_LAN)
+    adressen = [request.client.host if request.client else ""]
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if config.TRUST_PROXY and forwarded:
+        adressen += [part.strip() for part in forwarded.split(",")]
+    return [a for a in adressen if _classify(_parse_ip(a), lan_nets, []) != LAN]
 
 
 def client_tier(request: Request) -> str:
