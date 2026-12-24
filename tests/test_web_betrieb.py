@@ -337,7 +337,8 @@ def _backend(web, monkeypatch):
     monkeypatch.setattr(asyncio, "get_running_loop", asyncio.events.get_running_loop)
     monkeypatch.setattr(web.main, "_tabellen_fertig", False)
     monkeypatch.setattr(web.config, "WEB_PASSWORD", "geheim")
-    return TestClient(web.main.app, client=("192.168.68.20", 50000))
+    return TestClient(web.main.app, base_url="http://192.168.68.10:8012",
+                      client=("192.168.68.20", 50000))
 
 
 def _ordner_statt_nebendateien(web):
@@ -397,6 +398,89 @@ def test_unlesbare_datenbank_steht_mit_grund_im_protokoll(web, monkeypatch, capl
         assert seite.get("/api/health").json()["datenbank"] is False
         assert "lässt sich nicht öffnen" in seite.get("/api/auth/status").json()["error"]
     assert "kartenbot.db-wal" in caplog.text        # wie es im Ordner aussieht
+
+
+# --------------------------------------------------------------------------
+# Anmelden mit Discord
+# --------------------------------------------------------------------------
+def _mit_discord_anmelden(web, monkeypatch, discord, rueckgabe=None):
+    """Passwort, dann zu Discord und zurück. discord(request) spielt Discord."""
+    httpx = web.discordapi.httpx
+    echt = httpx.AsyncClient
+    monkeypatch.setattr(web.config, "DISCORD_CLIENT_ID", "111")
+    monkeypatch.setattr(web.config, "DISCORD_CLIENT_SECRET", "geheim")
+    monkeypatch.setattr(web.config, "OWNER_DISCORD_ID", str(ANNA))
+    monkeypatch.setattr(httpx, "AsyncClient",
+                        lambda **kw: echt(transport=httpx.MockTransport(discord), **kw))
+    with _backend(web, monkeypatch) as seite:
+        seite.post("/api/auth/password", json={"password": "geheim"})
+        hin = httpx.URL(seite.get("/api/auth/discord/start").json()["url"]).params
+        zurueck = seite.get("/api/auth/discord/callback", follow_redirects=False,
+                            params={"state": hin["state"], "code": "abc"} | (rueckgabe or {}))
+        return hin, zurueck, seite.get("/api/auth/status").json()["authenticated"]
+
+
+def _discord(web, konto=ANNA, status=200, token=None):
+    httpx = web.discordapi.httpx
+
+    def antwort(request):
+        if request.url.path.endswith("/oauth2/token"):
+            return httpx.Response(status, json=token or {"access_token": "t"})
+        return httpx.Response(200, json={"id": str(konto), "username": "anna"})
+    return antwort
+
+
+def test_besitzer_kommt_mit_discord_hinein(web, monkeypatch):
+    """Discord will die Rückkehr-Adresse beide Male genau gleich genannt bekommen."""
+    anfragen = []
+    antwort = _discord(web)
+
+    def discord(request):
+        anfragen.append(request.content.decode())
+        return antwort(request)
+
+    hin, zurueck, angemeldet = _mit_discord_anmelden(web, monkeypatch, discord)
+    assert hin["redirect_uri"] == "http://192.168.68.10:8012/api/auth/discord/callback"
+    assert web.main.urlencode({"redirect_uri": hin["redirect_uri"]}) in anfragen[0]
+    assert (zurueck.status_code, zurueck.headers["location"], angemeldet) == (303, "/", True)
+
+
+def test_rueckkehr_adresse_stimmt_auch_hinter_https(web):
+    """Der Proxy spricht mit dem Backend http, der Browser mit dem Proxy https."""
+    from starlette.requests import Request
+    app = web.main.app
+    anfrage = Request({"type": "http", "scheme": "http", "path": "/", "query_string": b"",
+                       "server": ("10.0.0.1", 8090), "app": app, "router": app.router,
+                       "headers": [(b"host", b"karten.example"),
+                                   (b"x-forwarded-proto", b"https")]})
+    assert (web.main._rueckkehr_adresse(anfrage)
+            == "https://karten.example/api/auth/discord/callback")
+
+
+@pytest.mark.parametrize("fall, rueckgabe, meldung", [
+    ({}, {"error": "access_denied", "code": ""}, "bei Discord abgebrochen"),
+    ({}, {"state": "fremd"}, "Der Login ist abgelaufen"),
+    ({"konto": BEN}, None, "nicht der eingetragene Besitzer"),
+    ({"status": 401, "token": {"error": "invalid_client"}}, None, "DISCORD_CLIENT_SECRET"),
+    ({"status": 400, "token": {"error": "invalid_grant"}}, None, "Bitte noch einmal versuchen")])
+def test_misslungener_discord_login_zeigt_eine_seite(web, monkeypatch, fall, rueckgabe, meldung):
+    """Nach der Rückkehr von Discord stand dort bisher nur roher JSON-Text."""
+    _, zurueck, angemeldet = _mit_discord_anmelden(
+        web, monkeypatch, _discord(web, **fall), rueckgabe)
+    assert zurueck.status_code >= 400 and not angemeldet
+    assert zurueck.headers["content-type"].startswith("text/html")
+    assert meldung in zurueck.text and 'href="/"' in zurueck.text
+
+
+def test_discord_nicht_erreichbar_und_fremder_text_wird_entschaerft(web, monkeypatch):
+    def discord(request):
+        raise web.discordapi.httpx.ConnectError("offline", request=request)
+
+    _, zurueck, _ = _mit_discord_anmelden(web, monkeypatch, discord)
+    assert "Discord ist nicht erreichbar" in zurueck.text
+    _, zurueck, _ = _mit_discord_anmelden(web, monkeypatch, discord,
+                                          {"error": "<script>alert(1)</script>"})
+    assert "<script>" not in zurueck.text and "&lt;script&gt;" in zurueck.text
 
 
 # --------------------------------------------------------------------------

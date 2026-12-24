@@ -2,8 +2,9 @@
 
 Stand: 24. Dezember 2026. Auf dem Branch `opus/durchsicht-und-fixes` liegt alles
 zusammen (Bot 2.5.1, Web 1.5.1): Teil 1 mit Designs, Level und Einladungen, die
-große Durchsicht und der Website-Stand von `main` (Web 1.5.0, „Eine Website statt
-zwei“). In `main` fehlen davon noch Teil 1 und die Durchsicht.
+große Durchsicht, der Website-Stand von `main` (Web 1.5.0, „Eine Website statt
+zwei“) und die Login-Reparatur aus `kartenbot-web-vereint`. In `main` fehlen davon
+noch Teil 1, die Durchsicht und die Login-Reparatur.
 Diese Datei ist für eine neue Sitzung
 gedacht: Sie sagt, wo alles liegt, was fertig ist, was als Nächstes ansteht
 und welche Fallen es gibt.
@@ -639,10 +640,10 @@ git log --oneline -5
 .venv-Python -m pytest -q
 ```
 
-Erwartung: sauberer Stand, 730 Tests grün, `main` und
-`feature/web-dashboard` auf demselben Commit. Auf dem Branch
-`opus/durchsicht-und-fixes` sind es **1139 Tests**. Die `.venv` braucht
-dafür zusätzlich `pytest` und `web/requirements.txt`. Für die Tests der
+Erwartung: sauberer Stand, `main` und `feature/web-dashboard` auf demselben
+Commit. Grün sein müssen dort 730 Tests, auf `kartenbot-web-vereint` 738 und auf
+`opus/durchsicht-und-fixes`, wo alles zusammen ist, **1147 Tests**. Die `.venv`
+braucht dafür zusätzlich `pytest` und `web/requirements.txt`. Für die Tests der
 Oberfläche muss Node installiert sein, sonst werden sie übersprungen.
 
 **Und das Wichtigste vor jeder Fehlersuche:** Steht in der Seitenleiste

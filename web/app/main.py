@@ -10,10 +10,12 @@ zusätzlich die passende Netzstufe. Discord-Aktionen laufen je nach Einstellung
 """
 from __future__ import annotations
 
+import html
 import logging
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
@@ -107,6 +109,13 @@ def _secure_cookie(request: Request) -> bool:
         request.headers.get("x-forwarded-proto", "").lower() == "https"
 
 
+def _rueckkehr_adresse(request: Request) -> str:
+    """Hierhin schickt Discord den Browser nach dem Anmelden zurück. Muss
+    Zeichen für Zeichen so im Discord-Entwicklerportal eingetragen sein."""
+    adresse = request.url_for("auth_discord_callback")
+    return str(adresse.replace(scheme="https") if _secure_cookie(request) else adresse)
+
+
 @app.get("/api/auth/status")
 def auth_status(request: Request):
     _tabellen_anlegen()         # tut nur etwas, wenn es beim Start nicht ging
@@ -140,23 +149,58 @@ def auth_discord_start(request: Request):
                                  "(DISCORD_CLIENT_ID und DISCORD_CLIENT_SECRET).")
     if not auth.current_session(request):
         raise HTTPException(401, "Bitte zuerst das Passwort eingeben.")
-    redirect_uri = str(request.url_for("auth_discord_callback"))
-    state = auth.new_oauth_state()
-    url = (f"https://discord.com/oauth2/authorize?client_id={config.DISCORD_CLIENT_ID}"
-           f"&response_type=code&scope=identify&state={state}"
-           f"&redirect_uri={redirect_uri}")
-    return {"url": url}
+    return {"url": "https://discord.com/oauth2/authorize?" + urlencode({
+        "client_id": config.DISCORD_CLIENT_ID,
+        "response_type": "code",
+        "scope": "identify",
+        "state": auth.new_oauth_state(),
+        "redirect_uri": _rueckkehr_adresse(request),
+    })}
 
 
 @app.get("/api/auth/discord/callback", name="auth_discord_callback")
-async def auth_discord_callback(request: Request, code: str = "", state: str = ""):
+async def auth_discord_callback(request: Request, code: str = "", state: str = "",
+                                error: str = ""):
+    """Rückkehr von Discord. Hier steht der Browser selbst auf der Adresse, ein
+    Fehler muss deshalb als Seite kommen und nicht als JSON."""
+    try:
+        return await _discord_anmelden(request, code, state, error)
+    except HTTPException as exc:
+        grund, status = str(exc.detail), exc.status_code
+    except (discordapi.DiscordError, database.WebDBError) as exc:
+        grund, status = str(exc), 502
+    return HTMLResponse(f"""<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Anmeldung · Kartenbot</title>
+  <link rel="stylesheet" href="/style.css?v={config.VERSION}">
+</head>
+<body>
+  <main class="gate">
+    <div class="gate-box">
+      <div class="gate-mark" aria-hidden="true">🃏</div>
+      <h1>Das hat nicht geklappt</h1>
+      <p class="gate-error" role="alert">{html.escape(grund)}</p>
+      <a class="btn primary wide" href="/" style="margin-top:16px">Zurück zur Anmeldung</a>
+    </div>
+  </main>
+</body>
+</html>""", status_code=status, headers={"Cache-Control": "no-store"})
+
+
+async def _discord_anmelden(request: Request, code: str, state: str, error: str) -> Response:
     if not auth.consume_oauth_state(state):
         raise HTTPException(400, "Der Login ist abgelaufen oder wurde nicht von dieser Seite "
                                  "gestartet. Bitte noch einmal versuchen.")
+    if error:
+        raise HTTPException(400, "Du hast die Anmeldung bei Discord abgebrochen."
+                            if error == "access_denied" else f"Discord meldet: {error}")
     if not auth.current_session(request):
         raise HTTPException(401, "Bitte zuerst das Passwort eingeben.")
 
-    token = await discordapi.exchange_code(code, str(request.url_for("auth_discord_callback")))
+    token = await discordapi.exchange_code(code, _rueckkehr_adresse(request))
     user = await discordapi.whoami(token)
     discord_id = str(user.get("id") or "")
     name = user.get("global_name") or user.get("username") or discord_id

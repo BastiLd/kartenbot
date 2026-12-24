@@ -106,8 +106,14 @@ async def exchange_code(code: str, redirect_uri: str) -> str:
         "code": code,
         "redirect_uri": redirect_uri,
     }
-    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-        response = await client.post(f"{API_BASE}/oauth2/token", data=data)
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            response = await client.post(f"{API_BASE}/oauth2/token", data=data)
+    except httpx.RequestError as exc:
+        raise DiscordError(f"Discord ist nicht erreichbar: {exc}") from exc
+    if "invalid_client" in response.text:
+        raise DiscordError("Discord lehnt die Zugangsdaten ab. Stimmen DISCORD_CLIENT_ID und "
+                           "DISCORD_CLIENT_SECRET in Portainer?", response.status_code)
     if response.status_code >= 400:
         raise DiscordError("Der Discord-Login ist fehlgeschlagen. Bitte noch einmal versuchen.",
                            response.status_code)
