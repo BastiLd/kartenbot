@@ -11,6 +11,7 @@ zusätzlich die passende Netzstufe. Discord-Aktionen laufen je nach Einstellung
 from __future__ import annotations
 
 import logging
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,15 +31,28 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 app = FastAPI(title="Kartenbot Web", docs_url=None, redoc_url=None, openapi_url=None)
 
 
+_tabellen_fertig = False
+
+
 @app.on_event("startup")
-def _startup() -> None:
-    """Fehlende Tabellen anlegen. Läuft auch dann sauber, wenn die Datenbank
-    noch gar nicht existiert — dann meldet sich später jeder Endpunkt sauber."""
+def _tabellen_anlegen() -> None:
+    """Fehlende Tabellen anlegen, einmal je Programmstart.
+
+    Geht die Datenbank gerade nicht auf, läuft das Backend trotzdem weiter und
+    jeder Endpunkt meldet sich sauber. Bräche es hier ab, würde Docker es
+    endlos neu starten, und auf der Anmeldeseite stünde nur „502“ statt des
+    Grundes. Nachgeholt wird es beim nächsten Aufruf der Seite (auth_status).
+    """
+    global _tabellen_fertig
+    if _tabellen_fertig:
+        return
     try:
         with database.write_connection() as con:
             schema.init_schema(con)
-    except database.WebDBError:
-        pass
+    except (database.WebDBError, sqlite3.Error) as exc:
+        logging.error("Die Tabellen der Website fehlen noch: %s", exc)
+    else:
+        _tabellen_fertig = True
 
 
 # --------------------------------------------------------------------------
@@ -95,6 +109,7 @@ def _secure_cookie(request: Request) -> bool:
 
 @app.get("/api/auth/status")
 def auth_status(request: Request):
+    _tabellen_anlegen()         # tut nur etwas, wenn es beim Start nicht ging
     return auth.status(request)
 
 
@@ -109,6 +124,10 @@ def auth_password(body: PasswordBody, request: Request, response: Response):
         audit.record(actor="unbekannt", action="login.fehlgeschlagen", ok=False,
                      client_ip=request.client.host if request.client else None)
         raise HTTPException(401, "Falsches Passwort.")
+    # Ohne Datenbank bliebe die Seite nach dem Anmelden leer. Dann soll der
+    # Grund hier stehen, wo man ihn sieht.
+    with database.read_connection():
+        pass
     stage = auth.STAGE_PASSWORD if auth.discord_configured() else auth.STAGE_FULL
     auth.issue_cookie(response, auth.new_session(stage), _secure_cookie(request))
     return {"ok": True, "stage": stage, "discord_required": auth.discord_configured()}
@@ -178,8 +197,14 @@ def auth_owner_reset(request: Request, caller: auth.Caller = Depends(auth.requir
 # --------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    """Bewusst ohne Anmeldung: nur die Aussage „das Backend antwortet"."""
-    return {"ok": True, "version": config.VERSION}
+    """Bewusst ohne Anmeldung: nur, ob das Backend antwortet und ob es an die
+    Datenbank kommt. Den Grund nennen die Anmeldeseite und das Protokoll."""
+    try:
+        with database.read_connection():
+            datenbank = True
+    except database.WebDBError:
+        datenbank = False
+    return {"ok": True, "version": config.VERSION, "datenbank": datenbank}
 
 
 @app.get("/api/update-check")

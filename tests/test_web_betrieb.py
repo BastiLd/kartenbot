@@ -3,7 +3,8 @@
 Live-Betrieb, Bot-Log, ausführliche Spielerkarte und Update-Hinweis lagen
 früher auf einer zweiten Website (Port 7859). Dazu kommt ein Fehler, der beim
 Zusammenlegen aufgefallen ist: Gespeicherte Kartenänderungen standen nach dem
-Neuladen nicht mehr im Editor.
+Neuladen nicht mehr im Editor. Und einer, den das alte Dashboard hinterlässt:
+Es kann die Datenbank für Bot und Website blockieren.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -49,13 +51,13 @@ def web(tmp_path, monkeypatch):
             return importlib.import_module(f"app.{name}")
 
         def sql(self, befehl, *werte):
-            with sqlite3.connect(pfad) as con:
+            with closing(sqlite3.connect(pfad)) as con, con:
                 return con.execute(befehl, werte).fetchall()
 
     w = Web()
     monkeypatch.setattr(w.config, "DB_PATH", str(pfad))
     monkeypatch.setattr(w.config, "LOG_PATH", str(tmp_path / "bot.log"))
-    with sqlite3.connect(pfad) as con:
+    with closing(sqlite3.connect(pfad)) as con, con:
         w.schema.init_schema(con)
     return w
 
@@ -322,6 +324,79 @@ def test_update_hinweis_nur_bei_wirklich_neuerer_version(web, monkeypatch, antwo
 
 def test_versionen_werden_als_zahlen_verglichen(web):
     assert web.aktualisierung._teile("1.10.0") > web.aktualisierung._teile("1.9.9")
+
+
+# --------------------------------------------------------------------------
+# Blockierte Datenbank
+# --------------------------------------------------------------------------
+def _backend(web, monkeypatch):
+    """Das Backend, als wäre es gerade erst gestartet."""
+    from fastapi.testclient import TestClient
+    # conftest.py ersetzt get_running_loop für die Discord-Tests. Der TestClient
+    # hielte sich damit für schon gestartet.
+    monkeypatch.setattr(asyncio, "get_running_loop", asyncio.events.get_running_loop)
+    monkeypatch.setattr(web.main, "_tabellen_fertig", False)
+    monkeypatch.setattr(web.config, "WEB_PASSWORD", "geheim")
+    return TestClient(web.main.app, client=("192.168.68.20", 50000))
+
+
+def _ordner_statt_nebendateien(web):
+    ordner = [Path(f"{web.config.DB_PATH}{endung}") for endung in ("-wal", "-shm")]
+    for o in ordner:
+        o.mkdir()
+    return ordner
+
+
+def test_ordner_von_docker_sperren_niemanden_mehr_aus(web, monkeypatch):
+    """Startet das alte Dashboard, während der Bot steht, legt Docker -wal und
+    -shm als Ordner an. Danach ging die Datenbank bei niemandem mehr auf."""
+    from services import db as services_db
+
+    async def bot_startet():
+        try:
+            await services_db.init_db()
+        finally:
+            await services_db.close_db()
+
+    ordner = _ordner_statt_nebendateien(web)
+    with pytest.raises(sqlite3.OperationalError):
+        asyncio.run(bot_startet())
+
+    with _backend(web, monkeypatch) as seite:
+        assert seite.get("/api/health").json()["datenbank"] is True
+        assert seite.post("/api/auth/password", json={"password": "geheim"}).status_code == 200
+    assert not any(o.is_dir() for o in ordner)
+    asyncio.run(bot_startet())
+
+
+def test_backend_laeuft_ohne_datenbank_weiter_und_sagt_warum(web, monkeypatch):
+    """Früher brach es beim Start ab, und die Anmeldeseite zeigte nur 502."""
+    web.sql("DROP TABLE web_auth")
+    ordner = _ordner_statt_nebendateien(web)[0]
+    inhalt = ordner / "inhalt.txt"
+    inhalt.write_text("bleibt", encoding="utf-8")
+
+    with _backend(web, monkeypatch) as seite:
+        assert seite.get("/api/health").json() == {
+            "ok": True, "version": web.config.VERSION, "datenbank": False}
+        for antwort in (seite.get("/api/auth/status"),
+                        seite.post("/api/auth/password", json={"password": "geheim"})):
+            assert antwort.status_code == 503
+            assert ordner.name in antwort.json()["error"]
+        assert inhalt.exists()          # gelöscht werden nur leere Ordner
+
+        # Hindernis weg: Der nächste Aufruf der Seite holt die Tabellen nach.
+        inhalt.unlink()
+        assert seite.get("/api/auth/status").status_code == 200
+    assert web.sql("SELECT COUNT(*) FROM web_auth") == [(1,)]
+
+
+def test_unlesbare_datenbank_steht_mit_grund_im_protokoll(web, monkeypatch, caplog):
+    Path(web.config.DB_PATH).write_bytes(b"kein SQLite " * 100)
+    with _backend(web, monkeypatch) as seite:
+        assert seite.get("/api/health").json()["datenbank"] is False
+        assert "lässt sich nicht öffnen" in seite.get("/api/auth/status").json()["error"]
+    assert "kartenbot.db-wal" in caplog.text        # wie es im Ordner aussieht
 
 
 # --------------------------------------------------------------------------

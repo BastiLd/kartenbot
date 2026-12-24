@@ -43,7 +43,9 @@ Danach drei getrennte Teile — **wer nur einen aktualisiert, bekommt Fehler,
 die wie Programmfehler aussehen, aber keine sind.**
 
 1. **Bot** — im Bot-Manager von GitHub holen, **neu starten**.
-2. **Backend** — Portainer → Stacks → `kartenbot-web` → *Update the stack*.
+2. **Backend** — Portainer → *local* → Stacks → `kartenbot-web` →
+   *Pull and redeploy* → *Update*. Portainer holt den Code von GitHub und baut
+   selbst; *Re-pull image* braucht es dafür nicht.
 3. **Oberfläche** — `web/static/` als ZIP packen, in WebHafen über „ZIP
    hochladen" auswählen und **beide Fragen mit OK** bestätigen (entpacken,
    Ordner vorher leeren), dann Strg+F5. Wer bei der ersten Frage abbricht,
@@ -381,10 +383,23 @@ an, die Objekte zu *ändern* schon. Im Bot heißt die Liste `RAW_KARTEN`, nicht
 `karten`.
 
 **Fehler 502 auf der Anmeldeseite** kommt vom WebHafen, nicht vom Programm:
-Er erreicht das Backend nicht. Entweder läuft der Container `kartenbot-web`
-nicht, oder das API-Ziel der Website ist falsch. Zum Eingrenzen
-`http://192.168.68.10:8090/api/health` öffnen — antwortet das, liegt es am
-API-Ziel.
+Er erreicht das Backend nicht. Zum Eingrenzen
+`http://192.168.68.10:8090/api/health` öffnen — antwortet das, ist das API-Ziel
+der Website falsch. Antwortet es nicht, in Portainer beim Stack nach unten zu
+den Containern schauen: Steht dort *running*, aber bei *IP Address* und
+*Published Ports* nur ein Strich, stürzt das Backend beim Start ab und Docker
+startet es endlos neu. Den Grund nennt das Protokoll des Containers (*Logs*).
+Antwortet es mit `"datenbank": false`, läuft das Backend, kommt aber nicht an
+die Datenbank; warum, steht auf der Anmeldeseite und im Protokoll.
+
+**Das alte Dashboard (7859) kann die Datenbank für alle sperren.** Es bindet
+`kartenbot.db-wal` und `kartenbot.db-shm` einzeln ein. Diese Dateien gibt es nur,
+solange jemand die Datenbank offen hat. Startet das Dashboard, während der Bot
+steht, legt Docker an ihrer Stelle **Ordner** an, und danach bekommen Bot,
+Website und Dashboard die Datenbank nicht mehr auf („unable to open database
+file"). Die Daten sind dabei unversehrt. Das Backend räumt solche leeren Ordner
+selbst weg (`_raeume_falsche_ordner` in `database.py`), der Bot muss danach neu
+gestartet werden. Auf Dauer hilft nur, das alte Dashboard abzuschalten.
 
 **Die Versionsnummer steht an vier Stellen**: `web/VERSION`,
 `OBERFLAECHE_VERSION` in `app.js` und zweimal hinter `?v=` in `index.html`.
@@ -452,7 +467,7 @@ git log --oneline -5
 .venv-Python -m pytest -q
 ```
 
-Erwartung: sauberer Stand, 727 Tests grün, `main` und
+Erwartung: sauberer Stand, 730 Tests grün, `main` und
 `feature/web-dashboard` auf demselben Commit.
 
 **Und das Wichtigste vor jeder Fehlersuche:** Steht in der Seitenleiste
