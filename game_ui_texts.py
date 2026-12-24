@@ -92,6 +92,10 @@ INVITE_BTN_ADMIN = "Admin genehmigt"
 INVITE_CONFIRM_ACK_INVITER = "✅ Einlader hat bestätigt."
 INVITE_CONFIRM_ACK_INVITEE = "✅ Eingeladener hat bestätigt."
 INVITE_CONFIRM_ACK_ADMIN = "✅ Admin hat freigegeben."
+INVITE_ALREADY_COUNTED = (
+    "❌ Diese Person hat auf diesem Server schon einmal als Eingeladene gezählt. "
+    "Pro Person gibt es die Belohnung nur einmal."
+)
 INVITE_SUCCESS = (
     "🎉 Einladung bestätigt!\n"
     "**{inviter}** und **{invitee}** haben die Zuordnung bestätigt."
@@ -135,6 +139,43 @@ MAINTENANCE_DISABLED = "Wartungsmodus deaktiviert."
 MAINTENANCE_CANCELLED = "Änderung am Wartungsmodus abgebrochen."
 
 # Dev-Tools: Alpha-Modus
+# /täglich und /mission: Tageslimits. {zeit} ist ein Zeitstempel, Discord macht daraus
+# bei jedem Spieler die passende Uhrzeit und zählt selbst herunter.
+TAEGLICH_ZU_FRUEH = (
+    "⏳ Du hast deine tägliche Belohnung schon abgeholt. "
+    "Die nächste gibt es <t:{zeit}:R> (<t:{zeit}:f>)."
+)
+MISSION_LIMIT_ERREICHT = (
+    "❌ Du hast heute bereits deine {anzahl} Missionen aufgebraucht! Komme morgen wieder."
+)
+MISSION_LIMIT_BEIM_START = (
+    "❌ Du hast heute schon {anzahl} Missionen gestartet, mehr gehen pro Tag nicht. "
+    "Diese Mission bleibt für dich offen: Drück morgen einfach wieder auf den Start-Knopf."
+)
+
+START_FEHLGESCHLAGEN = (
+    "❌ Discord hat gerade nicht geantwortet, deshalb ging es nicht weiter. Es ist nichts "
+    "verloren: Versuch es in ein paar Sekunden einfach noch einmal."
+)
+MISSION_NOCH_OFFEN = (
+    "📌 Du hast noch eine Mission offen: {thread}. Nimm sie dort an oder lehne sie ab, "
+    "danach kannst du eine neue öffnen."
+)
+MISSION_VOR_START_ABGEBROCHEN = "Mission abgebrochen. Sie zählt nicht zu deinem Tageslimit."
+VERBESSERN_GRENZE = (
+    "❌ So viel passt nicht mehr: Dieser Wert ist inzwischen näher an der Obergrenze. "
+    "Es wurde kein Infinitydust abgezogen. Öffne `/verbessern` neu, dann siehst du den aktuellen Stand."
+)
+KANAL_ENTFERNT = (
+    "🗑️ {kanal} ist kein Bot-Kanal mehr. Der Bot reagiert hier ab jetzt nicht mehr auf Befehle. "
+    "Mit `/konfigurieren hinzufügen` schaltest du ihn wieder frei."
+)
+
+# Klick-Sperre für Kampf- und Missionsknöpfe (Doppelklick, zweites Gerät)
+KLICK_IN_ARBEIT = "⏳ Einen Moment, der letzte Klick wird noch ausgewertet."
+KLICK_ZU_SPAET = "❌ Diese Auswahl ist schon abgeschlossen."
+KAMPF_NACH_NEUSTART = "🔄 Der Bot wurde neu gestartet. Der Kampf geht hier weiter, du bist am Zug."
+
 ALPHA_FEATURE_DISABLED_TEXT = "🧪 Alpha ist aktiv: Mission, Story und Einladungen sind aktuell deaktiviert."
 ALPHA_CONFIRM_ON_TITLE = "Alpha-Modus einschalten?"
 ALPHA_CONFIRM_OFF_TITLE = "Alpha-Modus ausschalten?"

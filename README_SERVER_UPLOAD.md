@@ -6,15 +6,14 @@ Damit der Bot auf einem Server 24/7 laufen kann, brauchst du nicht den ganzen Pr
 
 Diese Dateien und Ordner müssen auf den Server:
 
-- `bot.py`
-- `karten.py`
-- `config.py`
-- `db.py`
+- **alle `*.py`-Dateien** aus dem Hauptordner (nicht nur `bot.py`: fehlt eine, startet der Bot
+  nicht, und ohne `namenconfig.py` und `mission_dust_config.py` läuft er still mit Standardwerten)
 - `requirements.txt`
 - `.env`
 - `botcommands/`
 - `botcore/`
 - `services/`
+- `simulation/`
 - `scripts/`
   Nur nötig, wenn du die Hilfsskripte auf dem Server auch benutzen willst.
 
@@ -36,8 +35,6 @@ Diese Sachen brauchst du für den Live-Betrieb nicht:
 - `README.md`
 - `README_SERVER_UPLOAD.md`
 - `pyrightconfig.json`
-- `list_commands.py`
-- `test_commands.py`
 
 ## Empfohlener Server-Ablauf
 
@@ -62,7 +59,10 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-5. `.env` korrekt setzen. Mindestens der Bot-Token muss stimmen.
+5. `.env` korrekt setzen. Mindestens der Bot-Token muss stimmen. Ist der Bot auf mehreren
+   Servern, gehört auch `KARTENBOT_VERTRAUTE_SERVER=` mit den IDs deiner eigenen Server hinein
+   (mit Komma getrennt). Sonst kann sich der Besitzer jedes anderen Servers selbst Karten und
+   Dust geben, denn die Sammlungen gelten überall gemeinsam.
 6. Bot starten:
 
 ```powershell
@@ -88,13 +88,11 @@ Am saubersten ist Linux mit `systemd`.
 
 Wenn du nur das Nötigste hochladen willst, nimm:
 
-- `bot.py`
-- `karten.py`
-- `config.py`
-- `db.py`
+- alle `*.py`-Dateien aus dem Hauptordner
 - `requirements.txt`
 - `.env`
 - `botcommands/`
 - `botcore/`
 - `services/`
+- `simulation/`
 - optional `kartenbot.db`

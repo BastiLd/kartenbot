@@ -111,8 +111,9 @@ class _Autor:
 
 def _nachricht(uid=1, text="", *, anhaenge=(), reaktionen=(), bezug=None, erwaehnungen=(),
                stunde=12, wochentag=0):
-    # Ein Montag zur gewünschten Stunde.
-    zeit = datetime(2026, 8, 3, stunde, 0, tzinfo=timezone.utc) + timedelta(days=wochentag)
+    # Ein Montag zur gewünschten Stunde (Uhrzeit in Österreich). Discord liefert UTC.
+    zeit = datetime(2026, 8, 3, stunde, 0, tzinfo=history_scan.ORTSZEIT) + timedelta(days=wochentag)
+    zeit = zeit.astimezone(timezone.utc)
     return SimpleNamespace(
         author=_Autor(uid), content=text, created_at=zeit,
         attachments=list(anhaenge), embeds=[], reactions=list(reaktionen),
@@ -152,6 +153,15 @@ def test_nachtstunden_werden_erkannt():
     history_scan._absorb(_nachricht(1, "hi", stunde=15), nutzer, netz, heat, None, kanal)
     assert nutzer[1]["nachts"] == 1
     assert heat[0][3] == 1 and heat[0][15] == 1
+
+
+def test_tag_und_stunde_gelten_in_oesterreich_nicht_in_utc():
+    """23:30 UTC am Sonntag ist bei den Spielern schon Montag, 1:30 Uhr (Sommerzeit)."""
+    nutzer, netz, heat = _leer()
+    nachricht = _nachricht(1, "hi")
+    nachricht.created_at = datetime(2026, 8, 2, 23, 30, tzinfo=timezone.utc)
+    history_scan._absorb(nachricht, nutzer, netz, heat, None, SimpleNamespace(id=1, name="nacht"))
+    assert heat[0][1] == 1 and sum(map(sum, heat)) == 1
 
 
 def test_lach_reaktionen_zaehlen_separat():

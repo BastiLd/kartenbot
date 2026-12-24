@@ -480,7 +480,9 @@ def test_alle_drei_kampfarten_schreiben_mit():
     assert quelle.count("move_log.merke_lage(") == 3, \
         "PvP, Bot-Zug und Mission muessen alle drei merken"
     assert quelle.count("move_log.schreibe_gemerkten_zug(") == 3
-    assert quelle.count("move_log.setze_ausgang(") == 3
+    # Spieler- und Bot-Zug im 1v1 enden gemeinsam in _finish_fight, Missionen in
+    # _finish_wave_if_over.
+    assert quelle.count("move_log.setze_ausgang(") == 2
 
 
 def test_gemerkt_wird_vor_geschrieben():

@@ -1,4 +1,5 @@
-﻿import logging
+﻿import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager
 
@@ -76,6 +77,18 @@ LEVEL_TABLES_SQL = (
 )
 
 _db = None
+_db_lock: asyncio.Lock | None = None
+_db_lock_loop: asyncio.AbstractEventLoop | None = None
+_db_lock_owner: asyncio.Task | None = None
+_schema_ready_for: str | None = None
+
+
+def _connection_lock() -> asyncio.Lock:
+    global _db_lock, _db_lock_loop
+    loop = asyncio.get_running_loop()
+    if _db_lock is None or _db_lock_loop is not loop:
+        _db_lock, _db_lock_loop = asyncio.Lock(), loop
+    return _db_lock
 
 
 async def connect_db():
@@ -92,7 +105,8 @@ async def connect_db():
 
 
 async def close_db():
-    global _db
+    global _db, _schema_ready_for
+    _schema_ready_for = None
     if _db is not None:
         await _db.close()
         _db = None
@@ -100,15 +114,41 @@ async def close_db():
 
 @asynccontextmanager
 async def db_context():
-    db = await connect_db()
-    try:
-        yield db
-    except Exception as exc:
-        if isinstance(exc, aiosqlite.OperationalError) and "no such table: active_sessions" in str(exc).lower():
-            logging.debug("DB table active_sessions is not available yet")
-        else:
-            logging.exception("DB operation failed")
-        raise
+    """Zugriff auf die Datenbank, immer nur ein Block auf einmal.
+
+    Alle Funktionen teilen sich eine Verbindung. Ohne Reihenfolge konnte sich ein zweiter
+    Klick zwischen „nachsehen“ und „eintragen“ schieben (doppelte Belohnung), und das
+    ``commit`` oder ``rollback`` der einen Funktion traf halbfertige Änderungen einer
+    anderen. So ist jeder Block für sich abgeschlossen.
+
+    Deshalb im Block NIE auf Discord oder den Nutzer warten: Solange stehen alle anderen
+    Datenbankzugriffe. tests/test_datenbank.py prüft das.
+    """
+    global _db_lock_owner
+    task = asyncio.current_task()
+    if task is not None and _db_lock_owner is task:
+        # Verschachtelter Aufruf: gehört zum äußeren Block, sonst wartete er auf sich selbst.
+        yield await connect_db()
+        return
+    async with _connection_lock():
+        _db_lock_owner = task
+        db = None
+        try:
+            db = await connect_db()
+            yield db
+        except BaseException as exc:
+            if db is not None:
+                try:
+                    await db.rollback()
+                except Exception:
+                    logging.exception("DB rollback failed")
+            if isinstance(exc, aiosqlite.OperationalError) and "no such table: active_sessions" in str(exc).lower():
+                logging.debug("DB table active_sessions is not available yet")
+            elif isinstance(exc, Exception):
+                logging.exception("DB operation failed")
+            raise
+        finally:
+            _db_lock_owner = None
 
 
 async def _table_exists(db, table_name: str) -> bool:
@@ -154,9 +194,21 @@ async def _migrate_default_variant_card_names(db) -> None:
         await db.execute("DELETE FROM user_karten WHERE karten_name = ?", (base_name,))
 
 
-async def init_db():
-    db = await connect_db()
+async def init_db() -> None:
+    """Legt alle Tabellen an und ergänzt fehlende Spalten. Darf beliebig oft laufen."""
+    global _schema_ready_for
+    async with db_context() as db:
+        await _create_schema(db)
+    _schema_ready_for = str(DB_PATH)
 
+
+async def ensure_schema() -> None:
+    """Wie :func:`init_db`, aber nur, wenn das für diese Datenbank noch nicht passiert ist."""
+    if _schema_ready_for != str(DB_PATH):
+        await init_db()
+
+
+async def _create_schema(db) -> None:
     await db.execute(
         """
         CREATE TABLE IF NOT EXISTS user_karten (
@@ -336,6 +388,35 @@ async def init_db():
         )
         """
     )
+    # Nachfolger von durable_view_registry (bis v2.5.0). Die alte Tabelle kannte nur eine
+    # Nachricht je Kanal: Zwei offene Einladungen im selben Kanal verdrängten sich, und
+    # nach einem Neustart waren die Knöpfe der älteren tot. Hier zählt die Nachricht.
+    cursor = await db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'durable_views'")
+    if await cursor.fetchone() is None:
+        await db.execute(
+            """
+            CREATE TABLE durable_views (
+                message_id INTEGER PRIMARY KEY,
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                view_kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                exclusive INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            """
+            INSERT OR IGNORE INTO durable_views
+                (message_id, guild_id, channel_id, view_kind, payload_json, exclusive, updated_at)
+            SELECT message_id, guild_id, channel_id, view_kind, COALESCE(payload_json, '{}'),
+                   CASE WHEN view_kind = 'invite_confirm' THEN 0 ELSE 1 END, COALESCE(updated_at, 0)
+            FROM durable_view_registry
+            WHERE message_id IS NOT NULL AND view_kind IS NOT NULL
+            """
+        )
+    await db.execute("CREATE INDEX IF NOT EXISTS idx_durable_views_channel ON durable_views (guild_id, channel_id)")
     await db.execute(
         """
         CREATE TABLE IF NOT EXISTS active_sessions (
@@ -352,6 +433,8 @@ async def init_db():
         )
         """
     )
+    # Jede Nachricht in einem Kampf-Thread sucht hier nach dem laufenden Kampf.
+    await db.execute("CREATE INDEX IF NOT EXISTS idx_active_sessions_channel ON active_sessions (channel_id, status)")
     await db.execute(
         """
         CREATE TABLE IF NOT EXISTS managed_threads (

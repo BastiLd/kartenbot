@@ -75,12 +75,16 @@ def overview(guild: discord.Guild) -> dict:
 
 
 async def apply_changes(guild: discord.Guild, changes: list[dict], action: str, reason: str,
-                        *, progress=None, cancelled=None) -> dict:
+                        *, progress=None, cancelled=None, applied=None) -> dict:
     """Führt die Änderungen aus.
 
     ``changes``   Liste aus {"user_id": ..., "role_id": ...}
     ``progress``  optionale asynchrone Funktion(erledigt, gesamt)
     ``cancelled`` optionale asynchrone Funktion() -> bool, für den Abbruch-Knopf
+    ``applied``   optionale asynchrone Funktion(eintrag), direkt nach jeder Änderung
+
+    ``entfallen`` steht bei Einträgen, für die es nichts mehr zu tun gibt, weil Rolle oder
+    Person verschwunden sind.
     """
     if action not in ("add", "remove"):
         raise RoleCheckError("Die Aktion muss 'add' oder 'remove' sein.")
@@ -105,9 +109,9 @@ async def apply_changes(guild: discord.Guild, changes: list[dict], action: str, 
         member = guild.get_member(int(change["user_id"]))
 
         if role is None:
-            nicht_erlaubt.append({**eintrag, "grund": "Diese Rolle gibt es nicht mehr."})
+            nicht_erlaubt.append({**eintrag, "grund": "Diese Rolle gibt es nicht mehr.", "entfallen": True})
         elif member is None:
-            nicht_erlaubt.append({**eintrag, "grund": "Diese Person ist nicht mehr auf dem Server."})
+            nicht_erlaubt.append({**eintrag, "grund": "Diese Person ist nicht mehr auf dem Server.", "entfallen": True})
         else:
             eintrag["name"] = member.display_name
             eintrag["role_name"] = role.name
@@ -124,6 +128,8 @@ async def apply_changes(guild: discord.Guild, changes: list[dict], action: str, 
                     else:
                         await member.remove_roles(role, reason=reason[:400])
                     gesetzt.append(eintrag)
+                    if applied is not None:
+                        await applied(eintrag)
                 except discord.Forbidden:
                     nicht_erlaubt.append({
                         **eintrag,

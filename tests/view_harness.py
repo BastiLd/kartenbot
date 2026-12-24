@@ -17,7 +17,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import bot
-from db import close_db
+from db import close_db, init_db
 from karten import karten
 from services.card_variants import build_runtime_card
 
@@ -29,7 +29,7 @@ def make_cards(name1: str = "Black Widow", name2: str = "Wolverine"):
 def _neutralize_io(view):
     """Externe I/O-Grenzen abklemmen – Kampf-Logik bleibt unangetastet."""
     view.persist_session = AsyncMock()
-    view.battle_log_message = None  # _safe_edit_battle_log wird damit zum No-Op
+    view.battle_log_message = None  # ohne Nachricht wird kein Log geschrieben
     if hasattr(view, "_log_mission_attack_event"):
         view._log_mission_attack_event = AsyncMock()
     return view
@@ -82,6 +82,9 @@ def run_view_coro(coro_factory, *, timeout: float = 20.0):
 
     async def _wrap():
         try:
+            # Ein Zug liest die Verstärkungen des Spielers. Ohne die Tabellen lief der Test
+            # nur, wenn vorher zufällig ein anderer sie angelegt hatte.
+            await init_db()
             return await asyncio.wait_for(coro_factory(), timeout=timeout)
         finally:
             await close_db()

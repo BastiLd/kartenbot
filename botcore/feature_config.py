@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 _DEFAULTS: Dict[str, bool] = {
     "boss_switch_enabled": True,
     "name_normalization_enabled": True,
+    "mission_enemies_use_all_attacks": False,
 }
 
 
@@ -77,6 +78,11 @@ NAMENCONFIG: Dict[str, bool] = _load_namenconfig()
 def boss_switch_enabled() -> bool:
     """Gibt zurück, ob der Boss-Karten-Wechsel-Dialog aktiv ist."""
     return NAMENCONFIG["boss_switch_enabled"]
+
+
+def mission_enemies_use_all_attacks() -> bool:
+    """Gibt zurück, ob Missionsgegner alle ihre Attacken benutzen (sonst nur die stärksten)."""
+    return NAMENCONFIG["mission_enemies_use_all_attacks"]
 
 
 def name_normalization_enabled() -> bool:

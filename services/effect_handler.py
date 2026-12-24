@@ -18,7 +18,9 @@ from services.coercion import _maybe_int, _random_int_from_range, _range_pair
 
 
 def _effect_int(effect: dict[str, object], key: str, default: int = 0) -> int:
-    return _maybe_int(effect.get(key, default)) or default
+    # Eine gespeicherte 0 bleibt 0 ("or default" machte daraus z. B. wieder 1 Treffer).
+    value = _maybe_int(effect.get(key, default))
+    return default if value is None else value
 
 
 def _effect_amount(effect: dict[str, object], key: str, default: int = 0) -> int:
@@ -138,18 +140,27 @@ TURN_END_DECAY_EFFECT_TYPES = frozenset(
         # actually applies its next burn effects; turn-end decay would otherwise
         # remove it at the end of the very turn it was cast, before it could
         # ever trigger.
-        "disable_enemy_evade_and_block",
+        #
+        # "next_attack_flat_penalty" fehlt aus demselben Grund: Der Nachteil gilt für
+        # den NÄCHSTEN eigenen Angriff und wird dort verbraucht.
         "disable_enemy_heal_if_bleeding",
         "enemy_attack_self_damage",
         "enemy_force_min_damage",
         "enemy_next_special_self_damage",
         "enemy_special_self_damage",
         "heal_curse",
-        "incoming_damage_bonus",
-        "next_attack_flat_penalty",
         "standard_lock",
         "status_immunity",
         "interrupt_enemy_standard_or_heal_self",
+    }
+)
+# Diese Effekte liegen auf dem Gegner, wirken aber, wenn der ANWENDER angreift. Sie
+# zählen deshalb an dessen Zugende. Beim Anlegen kommt eine Runde dazu, weil der
+# laufende Zug schon mitzählt.
+APPLIER_TURN_DECAY_EFFECT_TYPES = frozenset(
+    {
+        "disable_enemy_evade_and_block",
+        "incoming_damage_bonus",
     }
 )
 

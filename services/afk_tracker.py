@@ -301,6 +301,14 @@ async def create_mission_state(battle_id: str, thread_id: int, user_id: int,
     return state
 
 
+def _ping_text(state: AfkState, ping: Ping) -> str:
+    if state.kind == "challenge":
+        return "⏰ Erinnerung: Hier wartet eine Herausforderung auf dich."
+    if ping.scope == "both" and state.active_player_id is not None:
+        return f"⏰ Erinnerung: Euer Kampf läuft noch. Am Zug ist <@{state.active_player_id}>."
+    return "⏰ Erinnerung: Du bist am Zug."
+
+
 async def _send_ping(bot, state: AfkState, ping: Ping) -> bool:
     """Sendet einen AFK-Ping. Gibt ``True`` zurück, wenn der Kanal/Thread dauerhaft
     weg ist (gelöscht oder kein Zugriff) und der Timer entfernt werden sollte."""
@@ -325,7 +333,7 @@ async def _send_ping(bot, state: AfkState, ping: Ping) -> bool:
     unique_recipients = list(dict.fromkeys(ping.recipients))
     mentions = " ".join(f"<@{uid}>" for uid in unique_recipients)
     try:
-        await channel.send(f"{mentions} ⏰ Erinnerung: Du bist am Zug.")
+        await channel.send(f"{mentions} {_ping_text(state, ping)}")
     except (discord.NotFound, discord.Forbidden):
         logger.info("AFK-Ping: Kanal %s beim Senden nicht mehr verfügbar – Timer wird entfernt (battle=%s)",
                     state.thread_id, state.battle_id)
@@ -336,20 +344,36 @@ async def _send_ping(bot, state: AfkState, ping: Ping) -> bool:
 
 
 async def tick(bot, state: AfkState, now: int | None = None) -> AfkState:
-    """Sendet fällige Pings, setzt das jeweilige Bit und persistiert (Req. 13.1–13.5)."""
+    """Sendet eine fällige Erinnerung und merkt sich, was schon verschickt ist (Req. 13.1–13.5)."""
     now = int(now if now is not None else time.time())
-    changed = False
-    for ping in evaluate_pings(state, now):
-        bit_value = 1 << ping.bit
-        if state.pings_sent_mask & bit_value:
-            continue
-        channel_gone = await _send_ping(bot, state, ping)
-        if channel_gone:
-            # Kanal/Thread ist weg -> verwaisten Timer löschen und nicht erneut persistieren.
-            await delete_state(state.battle_id)
-            return state
-        state.pings_sent_mask |= bit_value
-        changed = True
-    if changed:
-        await persist(state)
+    due = pending_pings(state, now)
+    if not due:
+        return state
+    # War der Bot länger aus, sind mehrere Stufen gleichzeitig fällig. Eine Nachricht reicht.
+    if await _send_ping(bot, state, due[-1]):
+        # Kanal/Thread ist weg -> verwaisten Timer löschen und nicht erneut persistieren.
+        await delete_state(state.battle_id)
+        return state
+    sent = 0
+    for ping in due:
+        sent |= 1 << ping.bit
+    state.pings_sent_mask |= sent
+    await _mark_pings_sent(state, sent)
     return state
+
+
+async def _mark_pings_sent(state: AfkState, sent: int) -> None:
+    """Setzt nur die Bits dieser Runde.
+
+    Während des Sendens kann ein Zug passiert oder der Kampf zu Ende sein. Ein UPSERT des
+    alten Stands machte das rückgängig oder legte den gelöschten Timer neu an.
+    """
+    from services.db import db_context
+
+    async with db_context() as db:
+        await db.execute(
+            "UPDATE afk_timers SET pings_sent_mask = pings_sent_mask | ? "
+            "WHERE battle_id = ? AND round_number = ? AND round_started_at = ?",
+            (sent, state.battle_id, state.round_number, state.round_started_at),
+        )
+        await db.commit()

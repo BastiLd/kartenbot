@@ -47,6 +47,7 @@ class NamenconfigLoaderTests(unittest.TestCase):
         fake = _make_fake_namenconfig(
             boss_switch_enabled=False,
             name_normalization_enabled=False,
+            mission_enemies_use_all_attacks=True,
         )
         with patch.dict(sys.modules, {"namenconfig": fake}):
             module = self._reload_feature_config()
@@ -56,8 +57,10 @@ class NamenconfigLoaderTests(unittest.TestCase):
                 {
                     "boss_switch_enabled": False,
                     "name_normalization_enabled": False,
+                    "mission_enemies_use_all_attacks": True,
                 },
             )
+            self.assertTrue(module.mission_enemies_use_all_attacks())
             self.assertFalse(module.boss_switch_enabled())
             self.assertFalse(module.name_normalization_enabled())
 
@@ -75,6 +78,7 @@ class NamenconfigLoaderTests(unittest.TestCase):
                 {
                     "boss_switch_enabled": True,
                     "name_normalization_enabled": True,
+                    "mission_enemies_use_all_attacks": False,
                 },
             )
             self.assertTrue(module.boss_switch_enabled())
@@ -99,6 +103,7 @@ class NamenconfigLoaderTests(unittest.TestCase):
                 {
                     "boss_switch_enabled": False,
                     "name_normalization_enabled": True,
+                    "mission_enemies_use_all_attacks": False,
                 },
             )
             self.assertFalse(module.boss_switch_enabled())
@@ -125,6 +130,7 @@ class NamenconfigLoaderTests(unittest.TestCase):
                 {
                     "boss_switch_enabled": True,  # Default, weil String verworfen
                     "name_normalization_enabled": False,  # gültig, wird übernommen
+                    "mission_enemies_use_all_attacks": False,  # fehlt, also Default
                 },
             )
             self.assertTrue(module.boss_switch_enabled())

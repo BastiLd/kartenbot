@@ -6,6 +6,8 @@ import discord
 from discord import SelectOption, ui
 
 from botcore.facades import GameplayFacade
+from services.user_data import MISSIONEN_PRO_TAG
+import game_ui_texts
 
 
 def register_gameplay_commands(bot, api: GameplayFacade) -> dict[str, object]:
@@ -47,13 +49,21 @@ def register_gameplay_commands(bot, api: GameplayFacade) -> dict[str, object]:
         mission_count = 0
         if not is_admin_user:
             mission_count = await api.get_mission_count(interaction.user.id)
-            if mission_count >= 2:
+            if mission_count >= MISSIONEN_PRO_TAG:
                 await api._send_ephemeral(
                     interaction,
-                    content=(
-                        "\u274c Du hast heute bereits deine 2 Missionen "
-                        "aufgebraucht! Komme morgen wieder."
-                    ),
+                    content=game_ui_texts.MISSION_LIMIT_ERREICHT.format(anzahl=MISSIONEN_PRO_TAG),
+                )
+                return
+
+            open_thread = await api._find_open_mission_thread(interaction.guild_id or 0, interaction.user.id)
+            if open_thread is not None:
+                try:
+                    await open_thread.add_user(interaction.user)  # falls man ihn verlassen hat
+                except discord.HTTPException:
+                    logging.info("Spieler %s nicht wieder in Thread %s", interaction.user.id, open_thread.id)
+                await api._send_ephemeral(
+                    interaction, content=game_ui_texts.MISSION_NOCH_OFFEN.format(thread=open_thread.mention)
                 )
                 return
 
@@ -75,6 +85,7 @@ def register_gameplay_commands(bot, api: GameplayFacade) -> dict[str, object]:
             operation_view.value,
             mission_number=mission_count + 1,
             is_admin=is_admin_user,
+            user_id=interaction.user.id,
         )
         embed = api._build_mission_embed(mission_data)
         mission_thread = await api._create_required_private_mission_thread(interaction)
@@ -101,8 +112,12 @@ def register_gameplay_commands(bot, api: GameplayFacade) -> dict[str, object]:
             await api.update_mission_request_message(request_id, message.id, message.channel.id)
             await interaction.followup.send(f"Mission-Thread erstellt: {mission_thread.mention}", ephemeral=True)
         else:
+            # Sonst gälte sie als „noch offen“ und würde jede weitere Mission sperren.
+            mission_view.stop()
+            await api.claim_mission_request(request_id, "expired")
+            await api._close_mission_thread(mission_thread)
             await interaction.followup.send(
-                "\u274c Missions-Anfrage konnte nicht gesendet werden.",
+                "\u274c Missions-Anfrage konnte nicht gesendet werden. Bitte versuch es gleich noch einmal.",
                 ephemeral=True,
             )
 

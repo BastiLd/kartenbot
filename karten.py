@@ -585,8 +585,8 @@ karten = [
                                'landing_damage': [22, 30],
                                'target': 'self',
                                'type': 'airborne_two_phase'}],
-                  'info': 'Weicht dem nächsten Angriff aus und schlägt danach mit 22-30 Schaden ein. Der Gegner macht '
-                          'danach 12 Schaden weniger.',
+                  'info': 'Weicht dem nächsten Angriff aus und schlägt danach mit 22-30 Schaden ein. Der Gegner macht danach '
+                          '10-15 Schaden weniger.',
                   'name': 'Sternenflug'}]}
     ,
 
@@ -758,7 +758,7 @@ karten = [
                   'damage': [0, 0],
                   'effects': [{'chance': 1.0, 'percent': 0.3, 'target': 'self', 'turns': 2, 'type': 'damage_reduction'},
                               {'amount': 10, 'chance': 1.0, 'target': 'self', 'type': 'damage_boost', 'uses': 2}],
-                  'info': 'Nimmt 2 Runden lang 30% weniger Schaden und verstärkt die nächsten Standard-Angriffe um +10.',
+                  'info': 'Nimmt 2 Runden lang 30% weniger Schaden und verstärkt die nächsten 2 Angriffe um +10.',
                   'name': 'S.H.I.E.L.D. Verstärkung'},
                  {'button_style': 'blue',
                   'cooldown_turns': 6,
@@ -872,7 +872,7 @@ karten = [
                   'damage': [22, 28],
                   'ignore_defense': True,
                   'ignore_shield': True,
-                  'info': 'Verursacht 22-28 Schaden und soll Schilde sowie Verteidigung ignorieren.',
+                  'info': 'Verursacht 22-28 Schaden und ignoriert Schilde und Verteidigung.',
                   'name': 'Kraftfeld-Infiltration'},
                  {'button_style': 'red',
                   'cooldown_turns': 5,
@@ -905,8 +905,8 @@ karten = [
                                'target': 'enemy',
                                'turns': 1,
                                'type': 'enemy_special_self_damage'}],
-                  'info': 'Verursacht 12-16 Schaden. Die nächste gegnerische Spezialfähigkeit verursacht zusätzlich 12 '
-                          'Selbstschaden.',
+                  'info': 'Verursacht 12-16 Schaden. Setzt der Gegner in seinem nächsten Zug eine Spezialfähigkeit ein, '
+                          'erleidet er 12 Selbstschaden.',
                   'name': 'Ruf des Donners'},
                  {'button_style': 'green',
                   'cooldown_turns': 5,
@@ -949,8 +949,8 @@ karten = [
                   'effects': [{'chance': 1.0, 'miss_chance': 0.5, 'target': 'enemy', 'type': 'blind'},
                               {'amount': 15, 'chance': 1.0, 'target': 'self', 'type': 'damage_boost', 'uses': 1},
                               {'amount': 1, 'chance': 1.0, 'target': 'enemy', 'type': 'increase_random_enemy_cooldown'}],
-                  'info': 'Der nächste gegnerische Angriff hat 50% Verfehlchance und Reeds nächster Angriff macht +15 '
-                          'Schaden.',
+                  'info': 'Der nächste gegnerische Angriff hat 50% Verfehlchance, eine zufällige Abklingzeit des Gegners '
+                          'steigt um 1, und Reeds nächster Angriff macht +15 Schaden.',
                   'name': 'Taktische Analyse'},
                  {'button_style': 'red',
                   'cooldown_overrides_by_final_damage': [{'threshold': 40, 'turns': 7}, {'threshold': 55, 'turns': 8}],
@@ -1050,8 +1050,7 @@ karten = [
                   'damage': [0, 0],
                   'effects': [{'chance': 1.0, 'counter': 0, 'target': 'self', 'type': 'evade'},
                               {'amount': 5, 'chance': 1.0, 'target': 'enemy', 'turns': 2, 'type': 'incoming_damage_bonus'}],
-                  'info': 'Cyclops weicht dem nächsten Angriff aus und erhöht 2 Runden lang den eingehenden Schaden des '
-                          'Gegners.',
+                  'info': 'Cyclops weicht dem nächsten Angriff aus. Der Gegner nimmt 2 Runden lang 5 Schaden mehr pro Treffer.',
                   'name': 'Taktisches Manöver'},
                  {'button_style': 'blue',
                   'cooldown_turns': 5,
@@ -1104,7 +1103,8 @@ karten = [
                                'target': 'enemy',
                                'turns': 1,
                                'type': 'enemy_next_special_self_damage'}],
-                  'info': 'Starker Treffer. Die nächste gegnerische Spezialfähigkeit kostet den Gegner 15 HP.',
+                  'info': 'Starker Treffer. Setzt der Gegner in seinem nächsten Zug eine Spezialfähigkeit ein, kostet ihn das '
+                          '15 HP.',
                   'name': 'Zepter-Stoß'}]}
     ,
 

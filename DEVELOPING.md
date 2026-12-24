@@ -28,6 +28,8 @@ Konfiguration kommt aus:
 
 ## Tests
 
+Einmalig: `powershell -ExecutionPolicy Bypass -File .\scripts\setup_windows.ps1 -Dev`
+
 Volle Suite:
 
 ```powershell

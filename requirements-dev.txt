@@ -1,0 +1,6 @@
+# Zusätzlich zum Bot: alles, was die Tests brauchen (auch die der Website).
+# Installieren mit: scripts/setup_windows.ps1 -Dev
+-r requirements.txt
+-r web/requirements.txt
+pytest>=8,<10
+pytest-xdist>=3.6,<4

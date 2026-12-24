@@ -143,7 +143,7 @@ class MissionLogCacheTests(unittest.IsolatedAsyncioTestCase):
             view.battle_log_message = None  # Nachricht gelöscht / nie erstellt
             log_text = "Runde 1: Held trifft Gegner für 5 Schaden."
             embed = bot_module.discord.Embed(description=log_text)
-            await view._safe_edit_battle_log(embed)
+            view._update_battle_log_message(embed)
             self.assertEqual(view._battle_log_text_cache, log_text)
             # durable_log_text() fällt auf den Cache zurück, wenn keine Nachricht existiert.
             self.assertEqual(view.durable_log_text(), log_text)

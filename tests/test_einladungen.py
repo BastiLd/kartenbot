@@ -13,8 +13,8 @@ import pytest
 from services import db as db_modul
 from services import designs
 from services import level_rewards as lr
-from services.invite_store import (create_invite_pending, finalize_invite_pending_if_ready,
-                                   mark_invite_pending_flag)
+from services.invite_store import (ADMIN_APPROVAL_FROM, create_invite_pending,
+                                   finalize_invite_pending_if_ready, mark_invite_pending_flag)
 from services.user_data import get_infinitydust, get_user_karten
 
 EINLADER = 999_001_101
@@ -46,6 +46,8 @@ async def _einladung(nummer: int) -> dict:
         inviter_id=EINLADER, invitee_id=eingeladener, invitee_is_admin=False, need_admin=False)
     await mark_invite_pending_flag(pending_id, inviter=True)
     await mark_invite_pending_flag(pending_id, invitee=True)
+    if nummer > ADMIN_APPROVAL_FROM:
+        await mark_invite_pending_flag(pending_id, admin=True)
     ergebnis = await finalize_invite_pending_if_ready(pending_id, alpha_enabled=False)
     return {"ergebnis": ergebnis, "eingeladener": eingeladener}
 

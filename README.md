@@ -1,6 +1,6 @@
 # Deutscher Discord Sammelkarten-Bot
 
-**Version: v2.5.0**
+**Version: v2.5.1**
 
 Ein lokaler Discord-Bot für Sammelkartenkämpfe, Sammlung, Rewards und Admin-Tools. Der Bot nutzt Slash-Commands, Discord-Views und eine SQLite-Datenbank.
 
@@ -141,6 +141,12 @@ Der Validator prüft unter anderem:
 
 ## Tests und Qualitaet
 
+Einmalig die Test-Werkzeuge installieren:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\setup_windows.ps1 -Dev
+```
+
 Alle Tests:
 
 ```powershell
@@ -159,7 +165,7 @@ Alpha-Smoke-Check:
 .\.venv\Scripts\python.exe .\scripts\alpha_smoke.py
 ```
 
-Bei jedem Push auf `main` läuft zusätzlich GitHub Actions:
+Bei jedem Pull Request und jedem Push auf `main` läuft zusätzlich GitHub Actions:
 
 - Setup der Python-Umgebung
 - `py_compile`

@@ -30,43 +30,55 @@ async def upsert_durable_view(
     message_id: int,
     view_kind: str,
     payload: dict[str, Any] | None = None,
+    exclusive: bool = True,
 ) -> None:
+    """Merkt sich eine Nachricht mit Knöpfen, damit sie einen Neustart überlebt.
+
+    ``exclusive``: In diesem Kanal gilt immer nur die neueste Nachricht (Kampf- und
+    Missions-Threads). Der Eintrag der vorigen verschwindet dann. Einladungen stehen
+    dagegen zu mehreren im selben Kanal und bleiben unberührt.
+    """
     async with db_context() as db:
+        if exclusive:
+            await db.execute(
+                "DELETE FROM durable_views WHERE guild_id = ? AND channel_id = ? AND message_id != ? AND exclusive = 1",
+                (guild_id, channel_id, message_id),
+            )
         await db.execute(
             """
-            INSERT INTO durable_view_registry (guild_id, channel_id, message_id, view_kind, payload_json, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(guild_id, channel_id) DO UPDATE SET
-                message_id = excluded.message_id,
+            INSERT INTO durable_views (message_id, guild_id, channel_id, view_kind, payload_json, exclusive, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(message_id) DO UPDATE SET
+                guild_id = excluded.guild_id,
+                channel_id = excluded.channel_id,
                 view_kind = excluded.view_kind,
                 payload_json = excluded.payload_json,
+                exclusive = excluded.exclusive,
                 updated_at = excluded.updated_at
             """,
             (
+                message_id,
                 guild_id,
                 channel_id,
-                message_id,
                 view_kind,
                 json.dumps(payload or {}, ensure_ascii=True),
+                1 if exclusive else 0,
                 int(time.time()),
             ),
         )
         await db.commit()
 
 
-async def delete_durable_view(*, guild_id: int, channel_id: int) -> None:
+async def delete_durable_view(*, message_id: int) -> None:
     async with db_context() as db:
-        await db.execute(
-            "DELETE FROM durable_view_registry WHERE guild_id = ? AND channel_id = ?",
-            (guild_id, channel_id),
-        )
+        await db.execute("DELETE FROM durable_views WHERE message_id = ?", (message_id,))
         await db.commit()
 
 
 async def list_durable_views() -> list[dict[str, Any]]:
     async with db_context() as db:
         cursor = await db.execute(
-            "SELECT guild_id, channel_id, message_id, view_kind, payload_json, updated_at FROM durable_view_registry"
+            "SELECT guild_id, channel_id, message_id, view_kind, payload_json, updated_at FROM durable_views"
         )
         rows = await cursor.fetchall()
     return [
@@ -247,24 +259,24 @@ async def update_session_status(session_id: int, status: str) -> None:
         await db.commit()
 
 
-async def patch_active_session_payload(session_id: int, payload_updates: dict[str, Any]) -> dict[str, Any] | None:
-    session = await get_active_session(session_id)
-    if session is None:
-        return None
-    payload = dict(session.get("payload") or {})
-    payload.update(payload_updates or {})
-    await save_active_session(
-        session_id=session_id,
-        kind=str(session.get("kind") or ""),
-        guild_id=int(session.get("guild_id") or 0),
-        channel_id=int(session.get("channel_id") or 0),
-        thread_id=session.get("thread_id"),
-        battle_message_id=session.get("battle_message_id"),
-        log_message_id=session.get("log_message_id"),
-        status=str(session.get("status") or ""),
-        payload=payload,
-    )
-    return payload
+async def patch_active_session_payload(session_id: int, payload_updates: dict[str, Any]) -> bool:
+    """Ändert einzelne Felder eines laufenden Kampfes, ohne den Rest anzufassen.
+
+    Bewusst ein einziger Schreibbefehl: Früher wurde der ganze Stand gelesen und wieder
+    zurückgeschrieben. Speicherte der Kampf genau dazwischen, war dieser Zug verloren und
+    ein beendeter Kampf galt wieder als laufend.
+    """
+    async with db_context() as db:
+        cursor = await db.execute(
+            """
+            UPDATE active_sessions
+            SET payload_json = json_patch(COALESCE(NULLIF(payload_json, ''), '{}'), ?), updated_at = ?
+            WHERE session_id = ? AND status = 'active'
+            """,
+            (json.dumps(payload_updates or {}, ensure_ascii=True), int(time.time()), int(session_id)),
+        )
+        await db.commit()
+        return cursor.rowcount == 1
 
 
 async def save_managed_thread(*, thread_id: int, guild_id: int, kind: str, status: str = "active") -> None:

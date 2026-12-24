@@ -31,6 +31,23 @@ boss_switch_enabled = True
 name_normalization_enabled = True
 
 # ------------------------------------------------------------
+# mission_enemies_use_all_attacks
+# ------------------------------------------------------------
+# Wirkung: Welche Attacken Gegner und Bosse in Missionen benutzen.
+# False -> Wie bisher: In vier der fünf Operationen nehmen sie immer
+#          die Attacke mit dem höchsten Schaden. Schilde, Heilungen,
+#          Blendungen und Schwächungen kommen dort nie vor, obwohl
+#          sie in der Gegner-Vorschau stehen.
+# True  -> Fähigkeiten kommen vor dem Standardangriff, sobald sie
+#          bereit sind. Gemessen: Die Wellen 1 bis 3 werden dadurch
+#          leichter (viele Fähigkeiten machen weniger Schaden), Green
+#          Goblin und Agatha schwerer. Zahlen stehen in
+#          docs/releases/release_notes_v2.5.1.md.
+# Erlaubt: True | False
+# Default: False
+mission_enemies_use_all_attacks = False
+
+# ------------------------------------------------------------
 # Platzhalter — NOCH NICHT AKTIV in v2.3.0
 # ------------------------------------------------------------
 # Wird in einem späteren Update aktiviert. Für die Karten-Namen

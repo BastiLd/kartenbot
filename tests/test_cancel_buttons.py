@@ -41,6 +41,7 @@ class _FakeInteraction:
         self.response = _FakeResponse()
         self.channel = mock.Mock()
         self.guild = None
+        self.message = mock.Mock(edit=mock.AsyncMock())
 
 
 class ChallengeCancelTests(unittest.IsolatedAsyncioTestCase):
@@ -71,6 +72,7 @@ class ChallengeCancelTests(unittest.IsolatedAsyncioTestCase):
             # Req. 12.5: AFK-State wird sofort entfernt.
             del_state.assert_called_once_with("challenge:999")
             del_thread.assert_called_once()
+        interaction.message.edit.assert_awaited_once_with(view=None)
 
 
 if __name__ == "__main__":

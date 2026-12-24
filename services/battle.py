@@ -153,7 +153,7 @@ def resolve_multi_hit_damage(
         except Exception:
             guaranteed_min_per_hit = hit_min
 
-    guaranteed_hits = max(0, min(hits, _safe_int(multi_hit.get("guaranteed_hits", 0))))
+    guaranteed_hits = hits if chance >= 1.0 else max(0, min(hits, _safe_int(multi_hit.get("guaranteed_hits", 0))))
     if force_max or guaranteed_hit:
         landed = hits
     else:

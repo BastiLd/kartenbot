@@ -387,13 +387,12 @@ async def rueckfrage_anlegen(guild_id: int, user_id: int, von_stufe: int, auf_st
     Rückfrage offen ist, wird sie nur erweitert und nicht neu gestellt.
     """
     await ensure_schema()
-    offen = await offene_rueckfrage(guild_id, user_id)
     async with db_context() as db:
-        if offen:
-            await db.execute(
-                "UPDATE level_rueckfragen SET von_stufe = ?, auf_stufe = ? WHERE id = ?",
-                (max(int(offen["von_stufe"]), int(von_stufe)),
-                 min(int(offen["auf_stufe"]), int(auf_stufe)), int(offen["id"])))
+        cursor = await db.execute(
+            "UPDATE level_rueckfragen SET von_stufe = MAX(von_stufe, ?), auf_stufe = MIN(auf_stufe, ?) "
+            "WHERE guild_id = ? AND user_id = ? AND status = 'offen'",
+            (int(von_stufe), int(auf_stufe), int(guild_id), int(user_id)))
+        if cursor.rowcount > 0:
             await db.commit()
             return 0                # 0 heisst: schon bekannt, keine neue Nachricht
         cursor = await db.execute(
@@ -433,19 +432,42 @@ async def rueckfrage_nachricht_setzen(rueckfrage_id: int, nachricht_id: int) -> 
         await db.commit()
 
 
-async def rueckfrage_entscheiden(rueckfrage_id: int, behalten: bool) -> tuple[bool, int]:
-    """Behalten oder Entziehen. Gibt (hat geklappt, Anzahl Belohnungen) zurück."""
+async def rueckfrage_anpassen(guild_id: int, user_id: int, stufe: int) -> None:
+    """Die Person ist wieder aufgestiegen: Die offene Rückfrage schrumpft oder erledigt sich."""
+    offen = await offene_rueckfrage(guild_id, user_id)
+    if not offen or int(stufe) <= int(offen["auf_stufe"]):
+        return
+    erledigt = int(stufe) >= int(offen["von_stufe"])
+    async with db_context() as db:
+        await db.execute(
+            "UPDATE level_rueckfragen SET auf_stufe = ?, status = ? WHERE id = ? AND status = 'offen'",
+            (min(int(stufe), int(offen["von_stufe"])), "erledigt" if erledigt else "offen", int(offen["id"])))
+        await db.commit()
+
+
+async def rueckfrage_entscheiden(rueckfrage_id: int, behalten: bool, *,
+                                 aktuelle_stufe: int = 0) -> tuple[bool, int]:
+    """Behalten oder Entziehen. Gibt (hat geklappt, Anzahl Belohnungen) zurück.
+
+    ``aktuelle_stufe`` ist die Stufe, die die Person jetzt hat. Belohnungen bis dorthin
+    stehen ihr zu und werden nicht entzogen.
+    """
     fall = await rueckfrage(rueckfrage_id)
-    if not fall or str(fall.get("status")) != "offen":
+    if not fall:
         return False, 0
+    # Zuerst abhaken, dann handeln: Sonst könnten „Behalten“ und „Entziehen“ (Doppelklick,
+    # zweites Gerät) beide durchlaufen.
+    async with db_context() as db:
+        cursor = await db.execute(
+            "UPDATE level_rueckfragen SET status = ? WHERE id = ? AND status = 'offen'",
+            ("behalten" if behalten else "entzogen", int(rueckfrage_id)))
+        await db.commit()
+        if cursor.rowcount != 1:
+            return False, 0
     betroffen = await betroffene_belohnungen(int(fall["user_id"]), int(fall["von_stufe"]),
-                                             int(fall["auf_stufe"]))
+                                             max(int(fall["auf_stufe"]), int(aktuelle_stufe or 0)))
     anzahl = (await behalte(int(fall["user_id"]), betroffen) if behalten
               else await entziehe(int(fall["user_id"]), betroffen))
-    async with db_context() as db:
-        await db.execute("UPDATE level_rueckfragen SET status = ? WHERE id = ?",
-                         ("behalten" if behalten else "entzogen", int(rueckfrage_id)))
-        await db.commit()
     return True, anzahl
 
 

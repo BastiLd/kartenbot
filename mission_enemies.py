@@ -312,7 +312,7 @@ OPERATION_GRUENER_TERROR_ENCOUNTERS: list[dict[str, Any]] = [
                 "damage": [10, 10],
                 "cooldown_turns": 3,
                 "info": "10 Sofortschaden und 5 Schaden in der nächsten Runde.",
-                "effects": [{"type": "burn", "target": "enemy", "duration": 1, "damage": 5, "chance": 1.0}],
+                "effects": [{"type": "burning", "target": "enemy", "duration": 1, "damage": 5, "chance": 1.0}],
             },
             {
                 "name": "Wahnsinniges Gelächter",
@@ -367,14 +367,14 @@ OPERATION_GRUENER_TERROR_ENCOUNTERS: list[dict[str, Any]] = [
                 "damage": [14, 14],
                 "cooldown_turns": 4,
                 "info": "14 Schaden und nächster Spieler-Spezialangriff verursacht 6 Rückstoß.",
-                "effects": [{"type": "counter_flat", "target": "enemy", "damage": 6, "uses": 1, "chance": 1.0}],
+                "effects": [{"type": "counter_flat", "target": "enemy", "damage": 6, "only_special": True, "uses": 1, "chance": 1.0}],
             },
             {
                 "name": "Halluzinogenes Gas",
                 "damage": [10, 10],
                 "cooldown_turns": 5,
                 "info": "10 Schaden und 50% Verfehlchance beim nächsten Angriff des Spielers.",
-                "effects": [{"type": "blind", "target": "enemy", "chance_value": 0.5, "chance": 1.0}],
+                "effects": [{"type": "blind", "target": "enemy", "miss_chance": 0.5, "chance": 1.0}],
             },
             {
                 "name": "Kürbisbomben-Teppich",
@@ -402,7 +402,7 @@ OPERATION_GOLDENER_KAEFIG_ENCOUNTERS: list[dict[str, Any]] = [
                 "damage": [5, 5],
                 "cooldown_turns": 3,
                 "info": "5 Schaden und 50% Verfehlchance auf den nächsten Angriff.",
-                "effects": [{"type": "blind", "target": "enemy", "chance_value": 0.5, "chance": 1.0}],
+                "effects": [{"type": "blind", "target": "enemy", "miss_chance": 0.5, "chance": 1.0}],
             },
             {
                 "name": "Schutzgeld-Erpressung",
@@ -464,7 +464,7 @@ OPERATION_GOLDENER_KAEFIG_ENCOUNTERS: list[dict[str, Any]] = [
                 "damage": [15, 15],
                 "cooldown_turns": 5,
                 "info": "15 Schaden und halbiert den nächsten Spielerangriff.",
-                "effects": [{"type": "incoming_damage_multiplier", "target": "enemy", "multiplier": 0.5, "uses": 1, "chance": 1.0}],
+                "effects": [{"type": "enemy_next_attack_reduction_percent", "target": "enemy", "percent": 0.5, "turns": 1, "chance": 1.0}],
             },
             {
                 "name": "Kevlar-Weste",
@@ -477,7 +477,6 @@ OPERATION_GOLDENER_KAEFIG_ENCOUNTERS: list[dict[str, Any]] = [
                 "name": "Kopfstoß",
                 "damage": [25, 25],
                 "cooldown_turns": 5,
-                "conditional_enemy_hp_below_pct": 1.0,
                 "info": "25 Schaden und kann betäuben.",
                 "effects": [{"type": "stun", "target": "enemy", "chance": 0.5}],
             },
@@ -497,7 +496,10 @@ OPERATION_GOLDENER_KAEFIG_ENCOUNTERS: list[dict[str, Any]] = [
                 "damage": [22, 22],
                 "cooldown_turns": 4,
                 "info": "22 Schaden und entfernt defensive Effekte.",
-                "effects": [{"type": "clear_negative_effects", "target": "self", "chance": 1.0}],
+                "effects": [
+                    {"type": "clear_negative_effects", "target": "self", "chance": 1.0},
+                    {"type": "remove_enemy_defenses", "target": "enemy", "chance": 1.0},
+                ],
             },
             {
                 "name": "Bestechungs-Versuch",
@@ -535,7 +537,7 @@ OPERATION_HEXENFEUER_ENCOUNTERS: list[dict[str, Any]] = [
                 "damage": [6, 6],
                 "cooldown_turns": 3,
                 "info": "6 Schaden. Nächster Spezialangriff verursacht 5 Rückstoß.",
-                "effects": [{"type": "counter_flat", "target": "enemy", "damage": 5, "uses": 1, "chance": 1.0}],
+                "effects": [{"type": "counter_flat", "target": "enemy", "damage": 5, "only_special": True, "uses": 1, "chance": 1.0}],
             },
             {
                 "name": "Starre",
@@ -560,7 +562,7 @@ OPERATION_HEXENFEUER_ENCOUNTERS: list[dict[str, Any]] = [
                 "damage": [10, 10],
                 "cooldown_turns": 4,
                 "info": "10 Schaden und halbiert den nächsten Spielerangriff.",
-                "effects": [{"type": "incoming_damage_multiplier", "target": "enemy", "multiplier": 0.5, "uses": 1, "chance": 1.0}],
+                "effects": [{"type": "enemy_next_attack_reduction_percent", "target": "enemy", "percent": 0.5, "turns": 1, "chance": 1.0}],
             },
             {
                 "name": "Phasen-Shift",
@@ -586,7 +588,7 @@ OPERATION_HEXENFEUER_ENCOUNTERS: list[dict[str, Any]] = [
                 "damage": [0, 0],
                 "cooldown_turns": 5,
                 "info": "Blockt bis zu 25 Schaden und kontert mit 5 Schaden.",
-                "effects": [{"type": "damage_reduction_flat", "target": "self", "amount": 25, "turns": 1, "chance": 1.0}],
+                "effects": [{"type": "damage_reduction_flat", "target": "self", "amount": 25, "counter": 5, "turns": 1, "chance": 1.0}],
             },
             {
                 "name": "Fluch der Langsamkeit",
@@ -657,3 +659,14 @@ def get_operation_goldener_kaefig_encounters() -> list[dict[str, Any]]:
 
 def get_operation_hexenfeuer_encounters() -> list[dict[str, Any]]:
     return deepcopy(OPERATION_HEXENFEUER_ENCOUNTERS)
+
+
+def all_mission_enemies() -> list[dict[str, Any]]:
+    """Alle Gegner aller Operationen, zum Prüfen und Auswerten."""
+    return [
+        *get_operation_broken_timeline_encounters(),
+        *get_operation_technischer_kollaps_encounters(),
+        *get_operation_gruener_terror_encounters(),
+        *get_operation_goldener_kaefig_encounters(),
+        *get_operation_hexenfeuer_encounters(),
+    ]

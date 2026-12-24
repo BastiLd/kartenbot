@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import time
 import unittest
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import bot as bot_module
 from bot import BattleView, EFFECT_TYPES_WITH_EFFECT_LOGS, FightFeedbackView, MAX_ATTACK_DAMAGE_PER_HIT, MissionBattleView
+from db import close_db, init_db
 from karten import karten
 from services import user_data as user_data_module
 from services.battle import (
@@ -473,7 +475,7 @@ class BattleUtilityTests(unittest.IsolatedAsyncioTestCase):
             "bot.spend_infinitydust",
             new=AsyncMock(return_value=True),
         ) as spend_mock, patch(
-            "bot.add_card_buff",
+            "bot.add_card_buff_capped",
             new=AsyncMock(),
         ) as add_buff_mock, patch(
             "bot.add_infinitydust",
@@ -905,12 +907,11 @@ class BattleUtilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Heilt 10-12 HP für 3 Runden", heal_line)
         self.assertNotIn("+10x3", heal_line)
 
-    async def test_get_card_buffs_removes_invalid_damage_buffs(self) -> None:
-        rows = [
-            {"user_id": 7, "card_name": "Testkarte", "attack_number": 1},
-            {"user_id": 7, "card_name": "Testkarte", "attack_number": 2},
-        ]
+    async def test_get_card_buffs_hides_invalid_damage_buffs_without_deleting(self) -> None:
+        # Bis v2.5.0 löschte schon das Lesen: Wer dafür bezahlt hatte, verlor sie, sobald die
+        # Attacke auf der Website auch nur kurz einen Effekt bekam.
         buff_rows = [
+            ("damage", 1, 5),
             ("damage", 2, 5),
             ("health", 0, 10),
         ]
@@ -927,8 +928,6 @@ class BattleUtilityTests(unittest.IsolatedAsyncioTestCase):
                 self.deleted_rows = []
 
             async def execute(self, query, params=()):
-                if "FROM user_card_buffs WHERE buff_type = 'damage'" in query:
-                    return _FakeCursor(rows)
                 if "SELECT buff_type, attack_number, buff_amount" in query:
                     return _FakeCursor(buff_rows)
                 raise AssertionError(f"Unexpected query: {query}")
@@ -957,8 +956,8 @@ class BattleUtilityTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(user_data_module, "db_context", _fake_db_context), patch.object(user_data_module, "karten", fake_cards):
             result = await user_data_module.get_card_buffs(7, "Testkarte")
 
-        self.assertEqual(fake_db.deleted_rows, [(7, "Testkarte", 1)])
-        self.assertEqual(result, buff_rows)
+        self.assertEqual(fake_db.deleted_rows, [])
+        self.assertEqual(result, [("damage", 2, 5), ("health", 0, 10)])
 
     async def test_add_card_buff_writes_buff_without_unrelated_analytics_context(self) -> None:
         class _FakeDb:
@@ -1014,16 +1013,18 @@ class BattleUtilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params, (44, "Iron-Man", "damage", 1, 3))
 
     async def test_add_exact_card_variant_once_blocks_duplicate_exact_variant(self) -> None:
-        with (
-            patch.object(user_data_module, "has_exact_card_variant", AsyncMock(side_effect=[False, True])),
-            patch.object(user_data_module, "add_karte_amount", AsyncMock()) as add_amount_mock,
-        ):
-            first_added = await user_data_module.add_exact_card_variant_once(101, "Alpha_Iron-Man")
-            second_added = await user_data_module.add_exact_card_variant_once(101, "Alpha_Iron-Man")
+        user_id = time.time_ns() % 10**15
+        await init_db()
+        try:
+            first_added = await user_data_module.add_exact_card_variant_once(user_id, "Alpha_Iron-Man")
+            second_added = await user_data_module.add_exact_card_variant_once(user_id, "Alpha_Iron-Man")
+            owned = [tuple(row) for row in await user_data_module.get_user_karten(user_id)]
+        finally:
+            await close_db()
 
         self.assertTrue(first_added)
         self.assertFalse(second_added)
-        add_amount_mock.assert_awaited_once_with(101, "Alpha_Iron-Man", 1)
+        self.assertEqual(owned, [("Alpha_Iron-Man", 1)])
 
     def test_multi_hit_force_max(self) -> None:
         cfg = {"hits": 3, "hit_chance": 0.45, "per_hit_damage": [1, 10]}
@@ -1607,7 +1608,7 @@ class FuseMultiplierViewTests(unittest.IsolatedAsyncioTestCase):
                 "bot.spend_infinitydust",
                 new=AsyncMock(return_value=True),
             ) as spend_mock, patch(
-                "bot.add_card_buff", new=AsyncMock()
+                "bot.add_card_buff_capped", new=AsyncMock()
             ) as add_buff_mock, patch(
                 "bot.add_infinitydust", new=AsyncMock()
             ):
@@ -1669,11 +1670,13 @@ class FuseMultiplierViewTests(unittest.IsolatedAsyncioTestCase):
         with patch(
             "bot.spend_infinitydust", new=AsyncMock(return_value=True)
         ), patch(
-            "bot.add_card_buff", new=AsyncMock()
+            "bot.add_card_buff_capped", new=AsyncMock()
         ), patch(
             "bot.add_infinitydust", new=AsyncMock()
         ), patch(
             "bot.get_card_buffs", new=AsyncMock(return_value=[])
+        ), patch(
+            "bot.get_user_karten", new=AsyncMock(return_value=[("Iron-Man", 1)])
         ), patch(
             "bot.get_infinitydust", new=AsyncMock(return_value=50)
         ), patch(
@@ -1740,11 +1743,13 @@ class FuseMultiplierViewTests(unittest.IsolatedAsyncioTestCase):
         with patch(
             "bot.spend_infinitydust", new=spend_mock
         ), patch(
-            "bot.add_card_buff", new=add_buff_mock
+            "bot.add_card_buff_capped", new=add_buff_mock
         ), patch(
             "bot.add_infinitydust", new=refund_mock
         ), patch(
             "bot.get_card_buffs", new=AsyncMock(return_value=[])
+        ), patch(
+            "bot.get_user_karten", new=AsyncMock(return_value=[("Iron-Man", 1)])
         ), patch(
             "bot.get_infinitydust", new=AsyncMock(return_value=0)
         ), patch(
@@ -2200,7 +2205,7 @@ class FightFeedbackAutoCloseTests(unittest.IsolatedAsyncioTestCase):
                 view.stop()
 
         update_mock.assert_awaited_once_with(321, "deleted")
-        delete_mock.assert_awaited_once_with(guild_id=123, channel_id=321)
+        delete_mock.assert_awaited_once_with(message_id=654)
         self.assertTrue(thread.deleted)
 
     async def test_feedback_view_bug_blocks_auto_close(self) -> None:
@@ -2351,6 +2356,7 @@ class _DummyGuild:
 class _DummyMessage:
     def __init__(self):
         self.guild = _DummyGuild()
+        self.channel = None
         self.edits = []
 
     async def edit(self, **kwargs):
@@ -4727,8 +4733,8 @@ class PersistentFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
             patch.object(bot_module, "get_pending_fight_requests", new=AsyncMock(return_value=[])),
             patch.object(bot_module, "get_pending_mission_requests", new=AsyncMock(return_value=[row])),
             patch.object(bot_module, "is_channel_allowed_ids", new=AsyncMock(return_value=True)),
-            patch.object(bot_module, "_fetch_channel_safe", new=AsyncMock(return_value=None)),
-            patch.object(bot_module, "_fetch_message_safe", new=AsyncMock(return_value=existing_message)),
+            patch.object(bot_module, "_fetch_channel_or_none", new=AsyncMock(return_value=None)),
+            patch.object(bot_module, "_fetch_message_or_none", new=AsyncMock(return_value=existing_message)),
             patch.object(bot_module, "_maybe_register_durable_message", new=AsyncMock()) as register_mock,
             patch.object(bot_module.bot, "get_guild", return_value=fake_guild),
             patch.object(bot_module.bot, "add_view") as add_view_mock,
@@ -4762,14 +4768,16 @@ class PersistentFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
             patch.object(bot_module, "ALPHA_PHASE_ENABLED", True),
             patch.object(bot_module, "get_pending_fight_requests", new=AsyncMock(return_value=[row])),
             patch.object(bot_module, "is_channel_allowed_ids", new=AsyncMock(return_value=True)),
-            patch.object(bot_module, "_fetch_message_safe", new=AsyncMock(return_value=None)),
+            patch.object(bot_module, "_fetch_message_or_none", new=AsyncMock(return_value=None)),
             patch.object(bot_module, "claim_fight_request", new=AsyncMock(return_value=True)) as claim_mock,
+            patch.object(bot_module.afk_tracker, "delete_state", new=AsyncMock()) as timer_mock,
             patch.object(bot_module.bot, "get_guild", return_value=fake_guild),
             patch.object(bot_module.bot, "add_view") as add_view_mock,
         ):
             await bot_module.resend_pending_requests()
 
         claim_mock.assert_awaited_once_with(77, "expired")
+        timer_mock.assert_awaited_once_with("challenge:77")
         fake_thread.send.assert_not_awaited()
         add_view_mock.assert_not_called()
 
@@ -4796,8 +4804,9 @@ class PersistentFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(bot_module, "ALPHA_PHASE_ENABLED", True),
             patch.object(bot_module, "get_pending_fight_requests", new=AsyncMock(return_value=[row])),
-            patch.object(bot_module, "_fetch_channel_safe", new=AsyncMock(return_value=None)),
+            patch.object(bot_module, "_fetch_channel_or_none", new=AsyncMock(return_value=None)),
             patch.object(bot_module, "claim_fight_request", new=AsyncMock(return_value=True)) as claim_mock,
+            patch.object(bot_module.afk_tracker, "delete_state", new=AsyncMock()) as timer_mock,
             patch.object(bot_module.bot, "get_guild", return_value=fake_guild),
         ):
             await bot_module.resend_pending_requests()
@@ -4818,6 +4827,7 @@ class PersistentFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
             guild=SimpleNamespace(get_member=lambda user_id: SimpleNamespace(id=user_id)),
             response=SimpleNamespace(defer=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()),
+            message=SimpleNamespace(edit=AsyncMock()),
         )
         replacement_thread = _FakeThread(555)
         view = bot_module.ChallengeResponseView(
@@ -4938,5 +4948,5 @@ class PersistentFlowRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         response_mock.assert_awaited_once()
         fallback_mock.assert_not_awaited()
-        delete_mock.assert_awaited_once_with(guild_id=123, channel_id=444)
+        delete_mock.assert_awaited_once_with(message_id=777)
         status_mock.assert_awaited_once_with(444, "deleted")

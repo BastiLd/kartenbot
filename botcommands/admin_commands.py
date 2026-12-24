@@ -5,7 +5,9 @@ from discord import app_commands
 
 from botcommands import design_admin, level_admin
 from botcore.facades import AdminFacade
+from botcore.messages import join_lines_within
 from services.card_grant import grant_cards_to_users
+from services.card_variants import exact_variant_names_with_amounts
 
 
 def register_admin_commands(bot, module: AdminFacade) -> dict[str, object]:
@@ -157,18 +159,7 @@ def register_admin_commands(bot, module: AdminFacade) -> dict[str, object]:
         if not await module.is_config_admin(interaction):
             await interaction.response.send_message("\u274c Keine Berechtigung.", ephemeral=True)
             return
-        visibility_key = module.command_visibility_key_for_interaction(interaction)
-        async with module.db_context() as db:
-            await db.execute(
-                "DELETE FROM guild_allowed_channels WHERE guild_id = ? AND channel_id = ?",
-                (interaction.guild_id, interaction.channel_id),
-            )
-            await db.commit()
-        await module._send_with_visibility(
-            interaction,
-            visibility_key,
-            content=f"\U0001F5D1\ufe0f Entfernt: {getattr(interaction.channel, "mention", "#unbekannt")}",
-        )
+        await module.send_configure_remove(interaction)
 
     @configure_group.command(name="liste", description="Nur f\u00fcr Admins!!!")
     async def configure_list(interaction: discord.Interaction):
@@ -449,17 +440,9 @@ def register_admin_commands(bot, module: AdminFacade) -> dict[str, object]:
                 parts.append("\u274c fehlgeschlagen: " + ", ".join(failed_names))
             line = f"{mention} \u2014 " + (" | ".join(parts) if parts else "_keine \u00c4nderung_")
             result_lines.append(line)
-        # Discord field max 1024 chars
-        joined_lines = "\n".join(result_lines)
-        if len(joined_lines) > 4000:
-            joined_lines = joined_lines[:3990] + "\n\u2026"
-        result_embed.add_field(
-            name=(
-                f"\u00dcbersicht (\u2705 {total_added} \u00b7 "
-                f"\u26a0\ufe0f {total_skipped} \u00b7 \u274c {total_failed})"
-            ),
-            value=joined_lines or "_keine_",
-            inline=False,
+        result_embed.description += (
+            f"\n\n**Übersicht (✅ {total_added} · ⚠️ {total_skipped} · ❌ {total_failed})**\n"
+            + join_lines_within(result_lines, 3800)
         )
         # Bei Single-User + genau 1 Karte: Karte mit Bild zeigen
         if len(target_user_ids) == 1 and len(selected_card_names) == 1:
@@ -655,24 +638,23 @@ def register_admin_commands(bot, module: AdminFacade) -> dict[str, object]:
                         await interaction.followup.send("\u23f0 Zeit abgelaufen. Vergabe abgebrochen.", ephemeral=True)
                     return
 
-            added_user_ids: list[int] = []
-            skipped_user_ids: list[int] = []
-            for current_user_id in selected_user_ids:
-                for card_name in selected_card_names:
-                    was_added = await module.add_exact_card_variant_once(current_user_id, card_name)
-                    if was_added:
-                        added_user_ids.append(current_user_id)
-                    else:
-                        skipped_user_ids.append(current_user_id)
-            summary_lines: list[str] = []
-            if added_user_ids:
-                summary_lines.append(f"\u2705 {len(selected_card_names)} Karte(n) gegeben an {_target_summary(interaction.guild, list(dict.fromkeys(added_user_ids)))}.")
-            if skipped_user_ids:
-                summary_lines.append(f"\u26a0\ufe0f Bereits vorhanden bei {_target_summary(interaction.guild, list(dict.fromkeys(skipped_user_ids)))}.")
-            await interaction.followup.send(
-                "\n".join(summary_lines) or "\u26a0\ufe0f Keine Änderungen durchgeführt.",
-                ephemeral=True,
+            # Je Nutzer zählen: Wer drei Karten bekommt und zwei schon hatte, steht sonst als
+            # „3 Karten gegeben“ UND „bereits vorhanden“ da.
+            summary = await grant_cards_to_users(
+                target_user_ids=selected_user_ids,
+                card_names=selected_card_names,
+                add_card=module.add_exact_card_variant_once,
+                is_card_known=lambda name: module._card_by_name_local(name) is not None,
             )
+            summary_lines: list[str] = []
+            for current_user_id in selected_user_ids:
+                parts = [f"✅ {len(summary.per_user_added(current_user_id))} neu"]
+                if summary.per_user_skipped(current_user_id):
+                    parts.append(f"⚠️ {len(summary.per_user_skipped(current_user_id))} schon vorhanden")
+                if summary.per_user_failed(current_user_id):
+                    parts.append(f"❌ {len(summary.per_user_failed(current_user_id))} fehlgeschlagen")
+                summary_lines.append(f"{_target_label(interaction.guild, current_user_id)}: " + " · ".join(parts))
+            await interaction.followup.send(join_lines_within(summary_lines, 1900), ephemeral=True)
             return
 
         if action == "card_remove":
@@ -724,29 +706,54 @@ def register_admin_commands(bot, module: AdminFacade) -> dict[str, object]:
                 )
                 return
 
-            changed_count = 0
+            group_label = module._rarity_label_from_key(rarity_key)
+            card_names = [name for card in cards_for_group if (name := str(card.get("name", "")).strip())]
             if action == "group_give":
-                for card in cards_for_group:
-                    card_name = str(card.get("name", "")).strip()
-                    if not card_name:
-                        continue
-                    await module.add_karte_amount(target_user_id, card_name, 1)
-                    changed_count += 1
+                added = 0
+                for card_name in card_names:
+                    if await module.add_exact_card_variant_once(target_user_id, card_name):
+                        added += 1
                 await interaction.followup.send(
-                    f"\u2705 {target_name} hat {changed_count} Karte(n) aus `{module._rarity_label_from_key(rarity_key)}` erhalten.",
+                    f"\u2705 {target_name}: {added} neue Karte(n) aus `{group_label}` erhalten, "
+                    f"{len(card_names) - added} waren schon da.",
                     ephemeral=True,
                 )
                 return
 
-            for card in cards_for_group:
-                card_name = str(card.get("name", "")).strip()
-                if not card_name:
-                    continue
-                removed = await module.remove_karte_amount(target_user_id, card_name, 1)
-                if removed > 0:
-                    changed_count += 1
+            # Im Besitz steht der Style (Standard_Iron-Man), in der Gruppe nur der Held (Iron-Man).
+            owned_rows = await module.get_user_karten(target_user_id)
+            owned = {
+                name: amount
+                for card_name in card_names
+                for name, amount in exact_variant_names_with_amounts(owned_rows, card_name, cards=module.karten)
+            }
+            affected = list(owned)
+            if not affected:
+                await interaction.followup.send(
+                    f"\u2139\ufe0f {target_name} hat keine Karten aus `{group_label}`.", ephemeral=True
+                )
+                return
+            confirm_view = module.GiveConfirmView(
+                interaction.user.id, confirm_label="🗑️ Jetzt entfernen", confirmed_text="✅ Bestätigt – entferne..."
+            )
             await interaction.followup.send(
-                f"\u2705 {target_name}: {changed_count} Karte(n) aus `{module._rarity_label_from_key(rarity_key)}` entfernt.",
+                join_lines_within(
+                    [f"**{len(affected)} Karte(n)** von {target_name} aus `{group_label}` entfernen (je 1x)?",
+                     *(f"- {name} (hat {owned[name]}x)" for name in affected)],
+                    1900,
+                ),
+                view=confirm_view,
+                ephemeral=True,
+            )
+            await confirm_view.wait()
+            if confirm_view.value is not True:
+                if confirm_view.value is None:
+                    await interaction.followup.send("\u23f0 Zeit abgelaufen. Nichts entfernt.", ephemeral=True)
+                return
+            for card_name in affected:
+                await module.remove_karte_amount(target_user_id, card_name, 1)
+            await interaction.followup.send(
+                f"\u2705 {target_name}: {len(affected)} Karte(n) aus `{group_label}` entfernt.",
                 ephemeral=True,
             )
             return

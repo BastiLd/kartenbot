@@ -6,8 +6,10 @@ import discord
 from discord import app_commands
 
 from botcommands.design_view import DesignView, lade_design_karten
-from botcommands.level_player import einladungen_anzeigen, level_anzeigen
+from botcommands.level_player import belohnungs_uebersicht, einladungen_anzeigen, level_anzeigen
 from botcore.facades import PlayerFacade
+from services.user_data import claim_daily_reward
+import game_ui_texts
 
 
 def register_player_commands(bot, module: PlayerFacade) -> dict[str, object]:
@@ -16,24 +18,13 @@ def register_player_commands(bot, module: PlayerFacade) -> dict[str, object]:
         visibility_key = module.command_visibility_key_for_interaction(interaction)
         now = int(module.time.time())
         is_admin_user = await module.is_admin(interaction)
-        async with module.db_context() as db:
-            cursor = await db.execute(
-                "SELECT last_daily FROM user_daily WHERE user_id = ?",
-                (interaction.user.id,),
+        rest_sekunden = await claim_daily_reward(interaction.user.id, now, ignore_cooldown=is_admin_user)
+        if rest_sekunden > 0:
+            await module._send_ephemeral(
+                interaction,
+                content=game_ui_texts.TAEGLICH_ZU_FRUEH.format(zeit=now + rest_sekunden),
             )
-            row = await cursor.fetchone()
-            if (not is_admin_user) and row and row[0] and now - row[0] < 86400:
-                stunden = int((86400 - (now - row[0])) / 3600)
-                await module._send_ephemeral(
-                    interaction,
-                    content=f"Du kannst deine t\u00e4gliche Belohnung erst in {stunden} Stunden abholen.",
-                )
-                return
-            await db.execute(
-                "INSERT OR REPLACE INTO user_daily (user_id, last_daily) VALUES (?, ?)",
-                (interaction.user.id, now),
-            )
-            await db.commit()
+            return
 
         user_id = interaction.user.id
         alpha_enabled = await module.is_alpha_enabled(interaction.guild_id)
@@ -129,36 +120,7 @@ def register_player_commands(bot, module: PlayerFacade) -> dict[str, object]:
             is_admin_user = await module.is_admin(interaction)
             logging.info("[INVITED] is_admin_user=%s user=%s", is_admin_user, interaction.user.id)
 
-            async with module.db_context() as db:
-                cursor = await db.execute("SELECT DISTINCT user_id FROM user_karten")
-                user_rows = await cursor.fetchall()
-
-                cursor = await db.execute("SELECT DISTINCT user_id FROM user_daily")
-                daily_rows = await cursor.fetchall()
-
-                cursor = await db.execute("SELECT DISTINCT user_id FROM user_infinitydust")
-                dust_rows = await cursor.fetchall()
-
-                all_user_ids = set()
-                for row in user_rows + daily_rows + dust_rows:
-                    all_user_ids.add(row[0])
-
-                if interaction.guild is not None:
-                    for member in interaction.guild.members:
-                        if not getattr(member, "bot", False):
-                            all_user_ids.add(member.id)
-
-                all_user_ids.discard(user_id)
-                logging.info("[INVITED] candidates_found=%s user=%s", len(all_user_ids), user_id)
-
-                if not all_user_ids:
-                    await interaction.followup.send(
-                        "\u274c Keine anderen Spieler gefunden! Es m\u00fcssen andere Spieler den Bot bereits genutzt haben.",
-                        ephemeral=True,
-                    )
-                    return
-
-            view = module.InviteUserSelectView(user_id, str(modus), list(all_user_ids))
+            view = module.InviteUserSelectView(user_id, str(modus))
             age_limit_days = await module.get_invite_max_member_age_days()
             if modus == "inviter":
                 title = "\U0001F381 Wen hast du eingeladen?"
@@ -172,8 +134,8 @@ def register_player_commands(bot, module: PlayerFacade) -> dict[str, object]:
                 "Danach erscheint eine \u00f6ffentliche Best\u00e4tigung: **Einlader** und **Eingeladener** "
                 "m\u00fcssen beide zustimmen.\n\n"
                 f"Der Eingeladene darf h\u00f6chstens **{age_limit_days} Tage** auf dem Server sein.\n\n"
-                "Bei der **ersten** abgeschlossenen Einladung eines Einladers bekommt der Einlader eine **Karte** "
-                "und der Eingeladene **5 Infinitydust**. Danach bekommen beide **5 Infinitydust**."
+                "Jede Person z\u00e4hlt auf diesem Server nur einmal als eingeladen.\n\n"
+                f"**Belohnungen**\n{belohnungs_uebersicht()}"
             )
 
             embed = discord.Embed(

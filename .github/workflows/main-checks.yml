@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -24,13 +25,16 @@ jobs:
           cache: pip
 
       - name: Setup project environment
-        run: .\scripts\setup_windows.ps1
+        run: .\scripts\setup_windows.ps1 -Dev
 
       - name: Compile core modules
         run: .\.venv\Scripts\python.exe -m py_compile bot.py karten.py
 
       - name: Validate card data
         run: .\.venv\Scripts\python.exe .\scripts\validate_cards.py
+
+      - name: Alpha smoke check
+        run: .\.venv\Scripts\python.exe .\scripts\alpha_smoke.py
 
       - name: Run test suite
         run: .\scripts\run_tests.ps1

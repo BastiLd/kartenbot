@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter, defaultdict
 from datetime import datetime
 from io import BytesIO
@@ -17,6 +18,7 @@ except ImportError as exc:  # pragma: no cover - runtime guard
 
 
 TZ = ZoneInfo("Europe/Vienna")
+DISCORD_ID_COLUMNS = frozenset({"guild_id", "channel_id", "thread_id", "actor_user_id", "target_user_id"})
 
 
 def _dt_text(timestamp: int) -> str:
@@ -48,7 +50,12 @@ def _safe_int(value: Any) -> int:
 
 
 async def build_stats_workbook() -> tuple[bytes, str]:
-    events = await fetch_events()
+    # Das Schreiben der Excel-Datei dauert bei vielen Ereignissen mehrere Sekunden. Im
+    # eigenen Thread laufen Kämpfe und Knöpfe währenddessen weiter.
+    return await asyncio.to_thread(_build_workbook, await fetch_events())
+
+
+def _build_workbook(events: list[dict[str, Any]]) -> tuple[bytes, str]:
     now = datetime.now(TZ).strftime("%Y-%m-%d_%H-%M-%S")
     filename = f"katabump_stats_{now}.xlsx"
 
@@ -170,7 +177,11 @@ async def build_stats_workbook() -> tuple[bytes, str]:
             str(payload),
         ]
         for col, value in enumerate(values):
-            events_ws.write(row_idx, col, value, cell_fmt)
+            if event_headers[col] in DISCORD_ID_COLUMNS:
+                # Excel rundet Zahlen auf 15 Stellen, Discord-IDs haben 18 bis 19.
+                events_ws.write_string(row_idx, col, str(value or ""), cell_fmt)
+            else:
+                events_ws.write(row_idx, col, value, cell_fmt)
     events_ws.set_column("A:O", 18)
 
     hero_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"selected": 0, "attacks": 0, "wins": 0, "losses": 0})

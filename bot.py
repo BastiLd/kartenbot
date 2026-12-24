@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
+import aiohttp
 import aiosqlite
 import sys
 import random
 import re
+import sqlite3
+import tempfile
 import time
 import os
 import traceback
+import zipfile
 from collections import deque
+from contextlib import closing
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from io import BytesIO
 from pathlib import Path
@@ -28,7 +35,7 @@ from botcommands import (
     register_player_commands,
 )
 from botcore.command_api import build_command_api
-from botcore.feature_config import boss_switch_enabled
+from botcore.feature_config import boss_switch_enabled, mission_enemies_use_all_attacks
 from services.mission_rewards import MissionRewardAccumulator, commit_on_mission_success
 from services import afk_tracker
 from services import mission_rewards
@@ -45,6 +52,7 @@ from botcore.messages import (
     PARTICIPANTS_OR_ADMINS_ONLY,
     SERVER_ONLY,
     THREAD_CLOSING,
+    join_lines_within,
 )
 from botcore.name_utils import escape_display_text, safe_display_name, safe_thread_name, safe_user_option_label
 from botcore.ui_common import (
@@ -103,6 +111,7 @@ from services.coercion import (
 )
 from services.effect_handler import (
     NEGATIVE_STATUS_EFFECT_TYPES,
+    APPLIER_TURN_DECAY_EFFECT_TYPES,
     TURN_END_DECAY_EFFECT_TYPES,
     _active_effect_entries,
     _append_active_effect,
@@ -160,6 +169,10 @@ from services.guild_settings import (
     set_message_visibility,
 )
 from services.invite_store import (
+    ADMIN_APPROVAL_FROM,
+    cancel_invite_pending,
+    list_open_invites,
+    was_already_invited,
     create_invite_pending,
     find_existing_invite_pair,
     finalize_invite_pending_if_ready,
@@ -202,13 +215,14 @@ from services import (bot_versions, card_store, card_testrun, designs, history_s
 from simulation import loader as simulation_loader
 from services.user_data import (
     add_exact_card_variant_once,
-    add_card_buff,
+    add_card_buff_capped,
     add_infinitydust as _add_infinitydust,
     add_karte,
     add_karte_amount,
     add_mission_reward,
     add_units,
     check_and_add_karte,
+    claim_mission_slot,
     delete_user_data,
     get_card_buffs,
     get_infinitydust,
@@ -218,14 +232,15 @@ from services.user_data import (
     get_team,
     get_user_karten,
     has_exact_card_variant,
-    increment_mission_count,
     log_admin_dust_action,
     remove_invalid_damage_card_buffs,
     remove_infinitydust,
+    release_mission_slot,
     remove_karte_amount,
     set_team,
     spend_infinitydust,
     spend_units,
+    MISSIONEN_PRO_TAG,
 )
 import secrets
 
@@ -239,7 +254,7 @@ _interaction_timestamps = deque()
 _persistent_views_registered = False
 _level_nachholen_erledigt = False
 
-__version__ = "2.5.0"
+__version__ = "2.5.1"
 
 
 class CardCatalog:
@@ -278,6 +293,7 @@ VIEW_KIND_MISSION_PAUSE = "mission_pause"
 VIEW_KIND_MISSION_NEW_CARD_SELECT = "mission_new_card_select"
 VIEW_KIND_MISSION_ENCOUNTER_PREVIEW = "mission_encounter_preview"
 VIEW_KIND_MISSION_BATTLE = "mission_battle"
+VIEW_KIND_MISSION_BOSS_REVIVE = "mission_boss_revive"
 VIEW_KIND_INVITE_CONFIRM = "invite_confirm"
 
 THREAD_KIND_FIGHT = "fight"
@@ -812,17 +828,37 @@ def _consume_turn_end_decay_effects(
     active_effects: dict[int, list[dict[str, object]]],
     player_id: int,
 ) -> None:
-    remove: list[dict[str, object]] = []
-    for effect in active_effects.get(player_id, []):
-        effect_type = str(effect.get("type") or "").strip().lower()
-        if effect_type not in TURN_END_DECAY_EFFECT_TYPES:
-            continue
-        turns_left = _effect_int(effect, "turns", 1) - 1
-        effect["turns"] = turns_left
-        if turns_left <= 0:
-            remove.append(effect)
-    for effect in remove:
+    """Zählt am Ende des Zuges von ``player_id`` die rundenweisen Effekte herunter.
+
+    Die meisten wirken im Zug des Betroffenen und zählen an dessen Zugende. Wirkt ein
+    Effekt dagegen, wenn der Anwender angreift, zählt er an dessen Zugende. Sonst wäre
+    er abgelaufen, bevor der Anwender wieder dran ist.
+    """
+    for owner_id in list(active_effects):
+        for effect in list(active_effects.get(owner_id, [])):
+            effect_type = str(effect.get("type") or "").strip().lower()
+            if effect_type in APPLIER_TURN_DECAY_EFFECT_TYPES:
+                counts_now = effect.get("applier") == player_id
+            else:
+                counts_now = effect_type in TURN_END_DECAY_EFFECT_TYPES and owner_id == player_id
+            if not counts_now:
+                continue
+            turns_left = _effect_int(effect, "turns", 1) - 1
+            effect["turns"] = turns_left
+            if turns_left <= 0:
+                _remove_active_effect(active_effects, owner_id, effect)
+
+
+def _consume_cooldown_freeze(active_effects: dict[int, list[dict[str, object]]], player_id: int) -> bool:
+    """``True``, wenn die Abklingzeiten dieser Seite in dieser Runde nicht sinken."""
+    effect = _find_active_effect(active_effects, player_id, "cooldown_freeze")
+    if effect is None:
+        return False
+    turns_left = _effect_int(effect, "turns", 1) - 1
+    effect["turns"] = turns_left
+    if turns_left <= 0:
         _remove_active_effect(active_effects, player_id, effect)
+    return True
 
 
 def _consume_attack_penalty(active_effects: dict[int, list[dict[str, object]]], player_id: int) -> int:
@@ -1342,7 +1378,7 @@ async def _require_optional_attack_confirmation(
         setattr(view, "_optional_attack_confirmations", confirmations)
     current = confirmations.get(player_id)
     if isinstance(current, dict):
-        same_attack = int(current.get("attack_index", -1) or -1) == int(attack_index)
+        same_attack = _maybe_int(current.get("attack_index")) == int(attack_index)
         same_name = str(current.get("attack_name") or "") == str(attack_name or "")
         if same_attack and same_name:
             confirmations.pop(player_id, None)
@@ -1367,20 +1403,24 @@ def _pick_resettable_cooldown_index(cooldown_map: dict[int, int], *, exclude_ind
     return candidates[0][0]
 
 
-def _apply_random_enemy_cooldown_increase(
-    attacks: list[dict],
-    cooldown_map: dict[int, int],
-    *,
-    amount: int,
-) -> tuple[int | None, int]:
+def _pick_random_special_index(attacks: list[dict]) -> int | None:
     standard_idx = _standard_attack_index(attacks)
     candidates = [idx for idx in range(min(4, len(attacks))) if idx != standard_idx]
-    if not candidates:
-        return None, 0
-    chosen_idx = random.choice(candidates)
-    bonus = max(1, int(amount or 1))
-    cooldown_map[chosen_idx] = max(0, int(cooldown_map.get(chosen_idx, 0) or 0)) + bonus
-    return chosen_idx, cooldown_map[chosen_idx]
+    return random.choice(candidates) if candidates else None
+
+
+def _attack_effect_types(attack: dict[str, Any]) -> set[str]:
+    return {
+        str(effect.get("type") or "").strip().lower()
+        for effect in attack.get("effects") or []
+        if isinstance(effect, dict)
+    }
+
+
+def _chance_value(raw: object) -> float:
+    """Wahrscheinlichkeit aus den Kartendaten: fehlt sie, gilt 100 %, eine 0 bleibt 0."""
+    value = _maybe_float(raw)
+    return 1.0 if value is None else max(0.0, min(1.0, value))
 
 
 def _resolve_multi_hit_damage_details(
@@ -1912,7 +1952,7 @@ def _attack_has_heal_component(attack: dict) -> bool:
         return True
     for effect in attack.get("effects", []):
         eff_type = str(effect.get("type") or "").strip().lower()
-        if eff_type in {"regen", "heal", "mix_heal_or_max"}:
+        if eff_type in _CURSE_BLOCKED_HEAL_EFFECTS:
             return True
     return False
 
@@ -2382,7 +2422,7 @@ def _build_fuse_card_select_embed(
     embed = discord.Embed(
         title=title,
         description=(
-            f"Du verwendest **{dust_amount} Infinitydust**.\n"
+            f"Du hast **{dust_amount} Infinitydust**. Wie viel du ausgibst, wählst du später.\n"
             f"❤️ Leben: **+{FUSE_HEALTH_BONUS}** (max. {FUSE_HP_CAP})\n"
             f"⚔️ Standard: **{STANDARD_DAMAGE_UPGRADE_MAX_TIMES}x +{STANDARD_DAMAGE_UPGRADE_STEP} Max-Schaden**\n"
             f"⚔️ Spezial: **{SPECIAL_DAMAGE_UPGRADE_MAX_TIMES}x +{SPECIAL_DAMAGE_UPGRADE_STEP} Max-Schaden**\n\n"
@@ -2558,10 +2598,22 @@ async def on_ready():
         logging.error("Self-bot erkannt. Bot-Tokens sind erforderlich. Shutdown.")
         await bot.close()
         return
-    await init_db()
-    await run_one_time_migrations()
+    await _prepare_database()
+    # Vor allem anderen, sonst gelten nach dem Start sekundenlang die Werte aus karten.py
+    # statt der auf der Website geänderten. Ein Kampf in dieser Zeit behielte sie ganz.
+    try:
+        await card_store.anwenden(RAW_KARTEN)
+    except Exception:
+        logging.exception("Kartenaenderungen konnten beim Start nicht angewendet werden")
+    _start_background_loops()
     await restore_bot_presence_status()
     logging.info("Bot ist online als %s", bot.user)
+    if not TRUSTED_GUILD_IDS and len(bot.guilds) > 1:
+        logging.warning(
+            "Der Bot ist auf %s Servern, und auf jedem davon kann der Besitzer Karten und Dust vergeben. "
+            "Mit KARTENBOT_VERTRAUTE_SERVER in der .env lässt sich das auf eigene Server begrenzen.",
+            len(bot.guilds),
+        )
     await _log_event_safe(
         "lifecycle_ready",
         command_name="startup",
@@ -2593,24 +2645,64 @@ async def on_ready():
             await _level_nachholen_beim_start()
         except Exception:
             logging.exception("Level-Nachholen beim Start fehlgeschlagen")
-    try:
-        await _restore_durable_views()
-    except Exception:
-        logging.exception("Failed to restore durable views on startup")
-    try:
-        await resend_pending_requests()
-    except Exception:
-        logging.exception("Failed to resend pending requests on startup")
-    # Req. 13: AFK-Ticker starten (idempotent; nur einmal pro Prozess).
-    global _afk_loop_task
+    # Nur einmal je Programmstart: Bei einer bloßen Neuverbindung leben alle Knöpfe noch.
+    # Ein Neuladen setzte laufende Kämpfe auf den letzten gespeicherten Stand zurück.
+    global _restore_task
+    if _restore_task is None:
+        _restore_task = asyncio.create_task(_restore_after_restart())
+
+
+async def _prepare_database() -> None:
+    """Legt Tabellen an. Hält gerade ein anderes Programm die Datenbank fest, wird gewartet."""
+    pause = 2
+    while True:
+        try:
+            await init_db()
+            await run_one_time_migrations()
+            return
+        except aiosqlite.OperationalError as exc:
+            if "locked" not in str(exc).lower():
+                raise
+            logging.warning("Datenbank beim Start gesperrt, neuer Versuch in %s s", pause)
+            await asyncio.sleep(pause)
+            pause = min(60, pause * 2)
+
+
+def _start_background_loops() -> None:
+    """Startet AFK-Erinnerungen, Lebenszeichen und Website-Aufträge, je einmal pro Prozess (Req. 13)."""
+    global _afk_loop_task, _heartbeat_task, _web_job_task
     if _afk_loop_task is None or _afk_loop_task.done():
         _afk_loop_task = asyncio.create_task(afk_tracker_loop())
-    global _heartbeat_task
     if _heartbeat_task is None or _heartbeat_task.done():
         _heartbeat_task = asyncio.create_task(heartbeat_loop())
-    global _web_job_task
     if _web_job_task is None or _web_job_task.done():
         _web_job_task = asyncio.create_task(web_job_loop())
+
+
+async def _restore_after_restart() -> None:
+    """Meldet Knöpfe und offene Anfragen von vor dem Neustart wieder an.
+
+    Ist Discord gerade gestört, bleibt der Rest gespeichert und kommt später dran.
+    """
+    started_at = int(time.time())
+    # Nur was es beim Start schon gab: Ein Kampf, der zwischen zwei Versuchen beginnt, hat seine
+    # Ansicht schon. Eine zweite würde ihn auf den gespeicherten Stand zurücksetzen.
+    known = {int(row.get("message_id", 0) or 0) for row in await list_durable_views()}
+    for pause in (0, 30, 120, 600, 1800):
+        await asyncio.sleep(pause)
+        missing = 0
+        for step in (lambda: _restore_durable_views(known), lambda: resend_pending_requests(started_at)):
+            try:
+                missing += await step()
+            except Exception:
+                logging.exception("Wiederherstellung nach dem Neustart fehlgeschlagen")
+        if not missing:
+            return
+        logging.warning("Discord gestört: %s Nachrichten mit Knöpfen warten noch auf die Wiederherstellung", missing)
+    logging.error("Wiederherstellung aufgegeben, der nächste Neustart versucht es erneut")
+
+
+_restore_task: "asyncio.Task | None" = None
 
 
 _afk_loop_task: "asyncio.Task | None" = None
@@ -2720,12 +2812,25 @@ async def _run_web_job(job: dict) -> dict:
         return await web_jobs.is_cancelled(job["id"])
 
     if art == "role.apply":
+        offen: list[dict] = []
+
+        async def vermerken(eintrag: dict) -> None:
+            # Sofort und nicht erst am Ende: Startet der Bot mittendrin neu, wüsste sonst
+            # niemand mehr, welche Rollen auf Zeit schon vergeben sind.
+            try:
+                await web_jobs.record_role_grants(
+                    guild.id, nutzlast.get("action", "add"), [eintrag],
+                    job.get("requested_by"), job["id"], nutzlast.get("expires_at"))
+            except Exception:
+                logging.exception("Rollenvergabe noch nicht vermerkt, neuer Versuch am Ende")
+                offen.append(eintrag)
+
         ergebnis = await role_manager.apply_changes(
             guild, nutzlast.get("changes", []), nutzlast.get("action", "add"),
             nutzlast.get("reason", "Über Kartenbot Web"),
-            progress=fortschritt, cancelled=abgebrochen)
+            progress=fortschritt, cancelled=abgebrochen, applied=vermerken)
         await web_jobs.record_role_grants(
-            guild.id, nutzlast.get("action", "add"), ergebnis["gesetzt"],
+            guild.id, nutzlast.get("action", "add"), offen,
             job.get("requested_by"), job["id"], nutzlast.get("expires_at"))
         return ergebnis
 
@@ -2919,26 +3024,54 @@ async def _run_ki_kontrollkampf(job: dict, nutzlast: dict) -> dict:
     return ergebnis
 
 
+# Rollen auf Zeit, deren Entfernen gescheitert ist: Eintrag -> (Versuche, nächster Versuch)
+_role_expiry_retries: dict[int, tuple[int, float]] = {}
+_ROLE_EXPIRY_PAUSE = 600
+_ROLE_EXPIRY_MAX_TRIES = 144  # bei 10 Minuten Pause ein Tag
+
+
 async def _expire_temporary_roles() -> None:
-    """Nimmt Rollen wieder weg, deren Frist abgelaufen ist ("Rolle auf Zeit")."""
+    """Nimmt Rollen wieder weg, deren Frist abgelaufen ist ("Rolle auf Zeit").
+
+    Als erledigt gilt eine Frist erst, wenn die Rolle wirklich weg ist. Sonst behielte
+    die Person sie nach einer kurzen Discord-Störung für immer.
+    """
     try:
         faellig = await web_jobs.due_expirations()
     except Exception:
         logging.exception("Abgelaufene Rollen konnten nicht ermittelt werden")
         return
     for eintrag in faellig:
-        guild = bot.get_guild(int(eintrag["guild_id"]))
-        if guild is None:
-            await web_jobs.mark_undone(eintrag["id"])
+        versuche, naechster = _role_expiry_retries.get(eintrag["id"], (0, 0.0))
+        if time.monotonic() < naechster:
             continue
-        try:
-            await role_manager.apply_changes(
-                guild, [{"user_id": eintrag["user_id"], "role_id": eintrag["role_id"]}],
-                "remove", "Rolle auf Zeit — Frist abgelaufen")
-        except Exception:
-            logging.exception("Abgelaufene Rolle konnte nicht entfernt werden (%s)",
-                              eintrag["id"])
-        await web_jobs.mark_undone(eintrag["id"])
+        if await _remove_expired_role(eintrag):
+            _role_expiry_retries.pop(eintrag["id"], None)
+            await web_jobs.mark_undone(eintrag["id"])
+        elif versuche + 1 >= _ROLE_EXPIRY_MAX_TRIES:
+            logging.error("Rolle auf Zeit nach %s Versuchen nicht entfernbar: %s", versuche + 1, eintrag)
+            _role_expiry_retries.pop(eintrag["id"], None)
+            await web_jobs.mark_undone(eintrag["id"])
+        else:
+            _role_expiry_retries[eintrag["id"]] = (versuche + 1, time.monotonic() + _ROLE_EXPIRY_PAUSE)
+
+
+async def _remove_expired_role(eintrag: dict) -> bool:
+    guild = bot.get_guild(int(eintrag["guild_id"]))
+    if guild is None:
+        return False
+    try:
+        ergebnis = await role_manager.apply_changes(
+            guild, [{"user_id": eintrag["user_id"], "role_id": eintrag["role_id"]}],
+            "remove", "Rolle auf Zeit — Frist abgelaufen")
+    except Exception:
+        logging.exception("Abgelaufene Rolle konnte nicht entfernt werden (%s)", eintrag["id"])
+        return False
+    return bool(
+        ergebnis["gesetzt"]
+        or ergebnis["schon_vorhanden"]
+        or any(abgelehnt.get("entfallen") for abgelehnt in ergebnis["nicht_erlaubt"])
+    )
 
 
 async def afk_tracker_loop() -> None:
@@ -3106,7 +3239,12 @@ class LevelRueckfrageView(ui.View):
     async def _entscheiden(self, interaction: discord.Interaction, behalten: bool) -> None:
         if not await self._darf(interaction):
             return
-        geklappt, anzahl = await level_rewards.rueckfrage_entscheiden(self.rueckfrage_id, behalten)
+        # Zwischen Frage und Antwort kann viel Zeit liegen. Was der Person laut ihren
+        # jetzigen Rollen zusteht, bleibt ihr auf jeden Fall.
+        fall = await level_rewards.rueckfrage(self.rueckfrage_id) or {}
+        stufe = await _level_aktuelle_stufe(int(fall.get("guild_id") or 0), int(fall.get("user_id") or 0))
+        geklappt, anzahl = await level_rewards.rueckfrage_entscheiden(
+            self.rueckfrage_id, behalten, aktuelle_stufe=stufe)
         if not geklappt:
             await interaction.response.edit_message(
                 content="Diese Rückfrage wurde schon entschieden.", embed=None, view=None)
@@ -3144,6 +3282,31 @@ def _level_rueckfrage_embed(name: str, user_id: int, fall: dict[str, Any],
     return discord.Embed(title="🎖️ Level-Rolle verloren", description="\n".join(zeilen), color=0xE67E22)
 
 
+async def _level_aktuelle_stufe(guild_id: int, user_id: int) -> int:
+    guild = bot.get_guild(guild_id)
+    member = guild.get_member(user_id) if guild is not None else None
+    if member is None:
+        return 0
+    zuordnung = await level_rewards.zuordnung_von(guild_id)
+    return level_rewards.stufe_aus_rollen([r.id for r in member.roles], zuordnung) if zuordnung else 0
+
+
+async def _level_rueckfrage_aktualisieren(guild_id: int, user_id: int, name: str) -> None:
+    """Die offene Rückfrage betrifft jetzt mehr Stufen: Die alte Nachricht muss das auch sagen."""
+    fall = await level_rewards.offene_rueckfrage(guild_id, user_id)
+    if not fall or not fall.get("nachricht_id"):
+        return
+    betroffen = await level_rewards.betroffene_belohnungen(
+        user_id, int(fall["von_stufe"]), int(fall["auf_stufe"]))
+    try:
+        besitzer = bot.get_user(BASTI_USER_ID) or await bot.fetch_user(BASTI_USER_ID)
+        kanal = besitzer.dm_channel or await besitzer.create_dm()
+        await kanal.get_partial_message(int(fall["nachricht_id"])).edit(
+            embed=_level_rueckfrage_embed(name, user_id, fall, betroffen))
+    except Exception:
+        logging.exception("Level-Rückfrage %s konnte nicht aktualisiert werden", fall.get("id"))
+
+
 async def _level_verlust(guild: discord.Guild, user_id: int, name: str,
                          von_stufe: int, auf_stufe: int, grund: str) -> None:
     """Rückfrage stellen, wenn durch die verlorenen Stufen etwas vergeben wurde."""
@@ -3152,6 +3315,7 @@ async def _level_verlust(guild: discord.Guild, user_id: int, name: str,
         return                       # nichts bekommen, nichts zu fragen
     neue_id = await level_rewards.rueckfrage_anlegen(guild.id, user_id, von_stufe, auf_stufe, grund)
     if not neue_id:
+        await _level_rueckfrage_aktualisieren(guild.id, user_id, name)
         return                       # es läuft schon eine Rückfrage für diese Person
     fall = await level_rewards.rueckfrage(neue_id) or {}
     view = LevelRueckfrageView(neue_id)
@@ -3218,6 +3382,7 @@ async def _level_rollenwechsel(before: discord.Member, after: discord.Member) ->
         logging.debug("Level-System auf %s ist aus — keine Vergabe", after.guild.id)
         return
     if nachher > vorher:
+        await level_rewards.rueckfrage_anpassen(after.guild.id, after.id, nachher)
         await _level_aufstieg(after, nachher)
     elif level_rewards.verloren_haben(vorher, nachher):
         await _level_verlust(after.guild, after.id, after.display_name, vorher, nachher,
@@ -3336,11 +3501,12 @@ async def on_message(message: discord.Message):
                         (message.author.id, message.guild.id, message.channel.id),
                     )
                     await db.commit()
-                    await message.channel.send(
-                        f"{message.author.mention} {game_ui_texts.INTRO_PROMPT_MESSAGE}",
-                        view=IntroEphemeralPromptView(message.author.id),
-                        allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
-                    )
+            if not already_seen:
+                await message.channel.send(
+                    f"{message.author.mention} {game_ui_texts.INTRO_PROMPT_MESSAGE}",
+                    view=IntroEphemeralPromptView(message.author.id),
+                    allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+                )
         except Exception:
             logging.exception("Failed to handle intro prompt for first channel message")
 
@@ -3386,7 +3552,36 @@ async def is_channel_allowed_ids(
         return True
     return False
 
+def _ein_klick_zur_zeit(handler):
+    """Nimmt in einer Ansicht immer nur einen Klick auf einmal an.
+
+    Bei jedem ``await`` kann der Bot schon den nächsten Klick bearbeiten. Ohne Sperre
+    griff ein Doppelklick zweimal an (der Gegner verlor seinen Zug), startete zwei
+    Bosskämpfe, zahlte Belohnungen doppelt aus, und „Abbrechen“ platzte mitten in den
+    Gegnerzug. Nach ``stop()`` zählt auch ein verspäteter Klick nicht mehr.
+    """
+
+    @functools.wraps(handler)
+    async def gesperrt(self, interaction: discord.Interaction, *args, **kwargs):
+        view = self.view if isinstance(self, ui.Item) else self
+        if view.is_finished():
+            await _safe_send_interaction_ephemeral(interaction, game_ui_texts.KLICK_ZU_SPAET)
+            return None
+        if view._klick_in_arbeit:
+            await _safe_send_interaction_ephemeral(interaction, game_ui_texts.KLICK_IN_ARBEIT)
+            return None
+        view._klick_in_arbeit = True
+        try:
+            return await handler(self, interaction, *args, **kwargs)
+        finally:
+            view._klick_in_arbeit = False
+
+    return gesperrt
+
+
 class RestrictedView(BaseRestrictedView):
+    _klick_in_arbeit = False  # siehe _ein_klick_zur_zeit
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, interaction_checker=is_channel_allowed, **kwargs)
 
@@ -3398,6 +3593,8 @@ class RestrictedModal(BaseRestrictedModal):
 
 class DurableView(RestrictedView):
     durable_view_kind = ""
+    # True: In diesem Kanal zählt nur die neueste Nachricht (Kampf- und Missions-Threads).
+    durable_exclusive = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -3420,17 +3617,14 @@ class DurableView(RestrictedView):
         self._durable_message_id = message_id
 
     async def clear_durable_registration(self) -> None:
-        guild_id = self._durable_guild_id
-        channel_id = self._durable_channel_id
+        message_id = self._durable_message_id
         self.bind_durable_message(guild_id=None, channel_id=None, message_id=None)
-        if not isinstance(guild_id, int) or guild_id <= 0:
-            return
-        if not isinstance(channel_id, int) or channel_id <= 0:
+        if not isinstance(message_id, int) or message_id <= 0:
             return
         try:
-            await delete_durable_view(guild_id=guild_id, channel_id=channel_id)
+            await delete_durable_view(message_id=message_id)
         except Exception:
-            logging.exception("Failed to clear durable view registry for channel %s", channel_id)
+            logging.exception("Failed to clear durable view registry for message %s", message_id)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: ui.Item[Any]) -> None:
         logging.exception("Durable view callback failed (%s)", self.durable_context_label(), exc_info=error)
@@ -3483,13 +3677,25 @@ async def _user_already_owns_card(user_id: int, reward_card: dict | None) -> boo
         return False
 
 
-def build_operation_broken_timeline_mission(*, mission_number: int | None = None, is_admin: bool = False) -> dict[str, Any]:
-    reward_card = random_gameplay_card(
-        karten,
-        alpha_enabled=ALPHA_PHASE_ENABLED,
-        context="mission_build_reward",
+def _mission_reward_card(user_id: int | None, mission_number: int | None, is_admin: bool) -> dict[str, Any]:
+    """Zieht die Belohnung. Für Spieler steht sie je Tag und Missionsnummer fest.
+
+    Man sieht sie vor dem Annehmen. Bei echtem Zufall rief man /mission so lange auf und
+    lehnte ab, bis die Wunschkarte kam.
+    """
+    fixed = None
+    if user_id and not is_admin:
+        fixed = random.Random(f"{int(user_id)}:{berlin_midnight_epoch()}:{mission_number or 1}")
+    return random_gameplay_card(
+        karten, alpha_enabled=ALPHA_PHASE_ENABLED, context="mission_build_reward", rng=fixed
     )
-    suffix = "Admin" if is_admin else f"{mission_number or 1}/2"
+
+
+def build_operation_broken_timeline_mission(
+    *, mission_number: int | None = None, is_admin: bool = False, user_id: int | None = None
+) -> dict[str, Any]:
+    reward_card = _mission_reward_card(user_id, mission_number, is_admin)
+    suffix = "Admin" if is_admin else f"{mission_number or 1}/{MISSIONEN_PRO_TAG}"
     return {
         "mission_id": "operation_broken_timeline",
         "title": game_ui_texts.operation_broken_timeline_title(is_admin=is_admin, suffix=suffix),
@@ -3539,19 +3745,18 @@ def build_mission_from_operation(
     *,
     mission_number: int | None = None,
     is_admin: bool = False,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     if operation_id == "operation_broken_timeline":
-        return build_operation_broken_timeline_mission(mission_number=mission_number, is_admin=is_admin)
+        return build_operation_broken_timeline_mission(
+            mission_number=mission_number, is_admin=is_admin, user_id=user_id
+        )
     payload = MISSION_OPERATION_DEFS.get(str(operation_id or "").strip()) or {}
     encounters_getter = payload.get("encounters_getter")
     encounters: list[dict[str, Any]] = []
     if callable(encounters_getter):
         encounters = list(encounters_getter())
-    reward_card = random_gameplay_card(
-        karten,
-        alpha_enabled=ALPHA_PHASE_ENABLED,
-        context="mission_build_reward",
-    )
+    reward_card = _mission_reward_card(user_id, mission_number, is_admin)
     title = str(payload.get("title") or "Operation")
     description = str(payload.get("description") or "Eine gefährliche Operation wartet auf dich.")
     return {
@@ -3652,6 +3857,26 @@ def _build_mission_enemy_preview_embed(
     return embed
 
 
+class StartFailed(RuntimeError):
+    """Die nächste Nachricht kam nicht an. Es ist nichts verbraucht, ein neuer Versuch hilft."""
+
+
+async def _send_or_fail(interaction: discord.Interaction, channel: object, **kwargs) -> discord.Message:
+    """Sendet eine Nachricht, ohne die ein Kampf nicht weitergeht. Kurze Störungen überbrückt sie."""
+    for pause in (0, 2, 6):
+        if pause:
+            await asyncio.sleep(pause)
+        message = await _safe_send_channel(interaction, channel, **kwargs)
+        if message is not None:
+            return message
+    raise StartFailed("Discord hat die Nachricht nicht angenommen")
+
+
+async def _tell_start_failed(interaction: discord.Interaction) -> None:
+    logging.warning("Start fehlgeschlagen, Spieler %s darf es noch einmal versuchen", interaction.user.id)
+    await _safe_send_interaction_ephemeral(interaction, game_ui_texts.START_FEHLGESCHLAGEN)
+
+
 async def _launch_mission_encounter_preview_or_wave(
     interaction: discord.Interaction,
     mission_state: dict[str, Any],
@@ -3669,7 +3894,7 @@ async def _launch_mission_encounter_preview_or_wave(
         return
     ms["preview_index"] = 0
     view = MissionEncounterPreviewView(user_id, ms, mode)
-    await _safe_send_channel(interaction, interaction.channel, embed=view.build_embed(), view=view)
+    await _send_or_fail(interaction, interaction.channel, embed=view.build_embed(), view=view)
 
 
 async def _continue_mission_after_pause_or_card_pick(
@@ -3921,6 +4146,20 @@ class HPView(RestrictedView):
                 child.label = self.hp_hearts
                 break
 
+@dataclass(slots=True)
+class AttackOutcome:
+    """Was ein Angriff bewirkt hat, siehe ``BattleMechanicsMixin._resolve_attack_hit``."""
+
+    damage: int = 0
+    is_critical: bool = False
+    hits: bool = True
+    miss_reason: str | None = None
+    confusion_self_damage: int = 0
+    heal_block_reason: str | None = None
+    base_damage: Any = 0
+    damage_buff: int = 0
+
+
 # View für Kampf-Buttons (unter der Karte)
 class BattleMechanicsMixin:
     """Identische Kampf-Mechanik-Methoden von BattleView und MissionBattleView.
@@ -3931,6 +4170,55 @@ class BattleMechanicsMixin:
 
     def durable_payload(self) -> dict[str, Any]:
         return {"session_id": self.session_id} if self.session_id else {}
+
+    # Kampf-Log im Thread. Der Zug wartet nicht darauf: Die Pause zwischen zwei Änderungen
+    # (sonst bremst Discord) hielt vorher jeden schnellen Zug bis zu einer Sekunde auf.
+    _LOG_EDIT_PAUSE_SECONDS = 0.9
+    _pending_log_embed: discord.Embed | None = None
+    _log_edit_task: asyncio.Task | None = None
+    _last_log_edit_ts = 0.0
+
+    def _update_battle_log_message(self, embed: discord.Embed) -> None:
+        """Merkt den neuen Log-Stand vor und schreibt ihn im Hintergrund.
+
+        Das Embed enthält immer den ganzen Kampf. Kommen Züge schneller als erlaubt, reicht
+        es deshalb, nur den neuesten Stand zu schreiben.
+        """
+        # v2.3.12: Text immer merken, auch ohne Nachricht, sonst fehlt "Kampf-Log per DM".
+        self._battle_log_text_cache = str(getattr(embed, "description", "") or "")
+        if self.battle_log_message is None:
+            return
+        self._pending_log_embed = embed
+        if self._log_edit_task is None or self._log_edit_task.done():
+            self._log_edit_task = asyncio.create_task(self._write_battle_log())
+
+    async def _write_battle_log(self) -> None:
+        attempt = 0
+        while self._pending_log_embed is not None and self.battle_log_message is not None:
+            pause = self._LOG_EDIT_PAUSE_SECONDS - (time.monotonic() - self._last_log_edit_ts)
+            if pause > 0:
+                await asyncio.sleep(pause)
+            message = self.battle_log_message
+            if message is None:
+                return
+            embed, self._pending_log_embed = self._pending_log_embed, None
+            try:
+                await message.edit(embed=embed)
+                attempt = 0
+            except (discord.NotFound, discord.Forbidden):
+                # Kanal/Thread gelöscht oder kein Zugriff. Wurde das Log inzwischen neu gesendet,
+                # gilt das nur für die alte Nachricht, und die neue enthält diesen Stand schon.
+                if self.battle_log_message is message:
+                    self.battle_log_message = None
+            except Exception as exc:
+                attempt += 1
+                if attempt <= 3:
+                    await asyncio.sleep(_rate_limit_delay_from_error(exc, attempt - 1))
+                    self._pending_log_embed = self._pending_log_embed or embed
+                else:
+                    logging.exception("Failed to edit battle log")
+                    attempt = 0
+            self._last_log_edit_ts = time.monotonic()
 
     def set_confusion(self, player_id: int, applier_id: int) -> None:
         battle_state.set_confusion(self.active_effects, self.confused_next_turn, player_id, applier_id)
@@ -3981,9 +4269,11 @@ class BattleMechanicsMixin:
                     continue
         per_hit_text = ", ".join(str(v) for v in per_hit_numbers) if per_hit_numbers else "-"
         total_damage = int(details.get("total_damage", 0) or 0)
+        upgrade_bonus = int(details.get("upgrade_bonus", 0) or 0)
+        upgrade_text = f" | Verbesserung: +{upgrade_bonus}" if upgrade_bonus > 0 and landed > 0 else ""
         self._append_effect_event(
             effect_events,
-            f"Treffer: {landed}/{hits} | Schaden pro Treffer: {per_hit_text} | Gesamt: {total_damage}.",
+            f"Treffer: {landed}/{hits} | Schaden pro Treffer: {per_hit_text}{upgrade_text} | Gesamt: {total_damage}.",
         )
 
     def _grant_airborne(self, player_id: int) -> None:
@@ -4170,17 +4460,28 @@ class BattleMechanicsMixin:
         attack_multiplier: float,
         force_max_damage: bool,
         guaranteed_hit: bool,
+        *,
+        max_only_bonus: int = 0,
     ) -> tuple[int, bool, int, int]:
         cap = MAX_ATTACK_DAMAGE_PER_HIT
         multi_hit = attack.get("multi_hit")
         if isinstance(multi_hit, dict):
+            # Verstärkung aus /verbessern. Bei Einzeltreffern steckt sie schon in
+            # base_damage, Mehrfachtreffer rechnen aber nicht mit base_damage.
+            upgrade_bonus = max(0, int(max_only_bonus or 0))
+            if upgrade_bonus > 0 and not force_max_damage:
+                upgrade_bonus = random.randint(0, upgrade_bonus)
             actual_damage, min_damage, max_damage, details = _resolve_multi_hit_damage_details(
                 multi_hit,
-                buff_amount=damage_buff,
+                buff_amount=damage_buff + upgrade_bonus,
                 attack_multiplier=attack_multiplier,
                 force_max=force_max_damage,
                 guaranteed_hit=guaranteed_hit,
             )
+            if upgrade_bonus > 0 or max_only_bonus > 0:
+                min_damage -= int(round(upgrade_bonus * attack_multiplier))
+                max_damage += int(round((max_only_bonus - upgrade_bonus) * attack_multiplier))
+                details["upgrade_bonus"] = upgrade_bonus
             actual_damage = min(cap, max(0, int(actual_damage)))
             min_damage = min(cap, max(0, int(min_damage)))
             max_damage = min(cap, max(min_damage, int(max_damage)))
@@ -4246,6 +4547,1041 @@ class BattleMechanicsMixin:
             self._max_hp_by_player,
             player_id,
         )
+
+    # ------------------------------------------------------------------
+    # Gemeinsamer Angriffsablauf
+    #
+    # Alle vier Zugarten (Spieler und Bot im 1v1, Spieler und Gegner in
+    # Missionen) rechnen Treffer und Fähigkeiten über die Methoden hier ab.
+    # Früher hatte jede Zugart ihre eigene Kopie. Neue Fähigkeiten landeten
+    # dann oft nur in einer davon und taten in den anderen Kämpfen still
+    # nichts. Neue Effekte deshalb immer in ``_apply_attack_effects``
+    # einbauen; tests/test_effekte_ueberall.py prüft, dass jede Fähigkeit
+    # in jeder Kampfart etwas bewirkt.
+    # ------------------------------------------------------------------
+    def _attacks_for(self, player_id: int) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def _cooldowns_for(self, player_id: int) -> dict[int, int]:
+        raise NotImplementedError
+
+    def _cooldown_drops_before_next_turn(self, player_id: int) -> bool:
+        """Sinkt die Abklingzeit dieser Seite noch einmal, bevor sie wieder am Zug ist?"""
+        return True
+
+    def _adjust_damage_before_shield(self, effect_events: list[str], *, actor_id: int, defender_id: int, damage: int) -> int:
+        """Haken für Boss-Regeln, die den Treffer kurz vor dem Schild verändern."""
+        return damage
+
+    def _after_hit(self, effect_events: list[str], *, actor_id: int, damage: int) -> None:
+        """Haken für Boss-Regeln direkt nach einem Treffer."""
+
+    def _heal_data_for(self, actor_id: int, attack: dict[str, Any], attack_name: str) -> object:
+        """Heilwert der Attacke; Missionen passen ihn für einzelne Bosse an."""
+        return attack.get("heal")
+
+    def _limit_heal(self, effect_events: list[str], *, actor_id: int, amount: int) -> int:
+        """Haken für Regeln, die eine Heilung verringern oder aufheben."""
+        return amount
+
+    def _apply_mode_specific_effect(self, effect_events: list[str], *, eff_type: str, target_id: int) -> bool:
+        """Haken für Effekte, die es nur in einer Kampfart gibt. ``True`` = erledigt."""
+        return False
+
+    def _hp_at_most_share(self, player_id: int, share: object) -> bool:
+        pct = _maybe_float(share)
+        return pct is not None and self._hp_for(player_id) <= int(self._max_hp_for(player_id) * pct)
+
+    def _is_heal_blocked_by_bleeding(self, player_id: int) -> bool:
+        """Carnages Chaos-Sturm: Wer blutet, kann nicht heilen."""
+        return (
+            _find_active_effect(self.active_effects, player_id, "disable_enemy_heal_if_bleeding") is not None
+            and _sum_target_dot_damage(self.active_effects, player_id, "bleeding") > 0
+        )
+
+    def _regen_tick_with_event(self, player_id: int, effect_events: list[str]) -> None:
+        """Regeneration zu Beginn des eigenen Zuges, mit Eintrag im Kampf-Log."""
+        blocked = self._is_heal_blocked_by_bleeding(player_id)
+        had_regen = _find_active_effect(self.active_effects, player_id, "regen") is not None
+        healed = battle_state.apply_regen_tick(
+            self.active_effects,
+            self._hp_by_player,
+            self._max_hp_by_player,
+            player_id,
+            blocked=blocked,
+        )
+        if healed > 0:
+            self._append_effect_event(effect_events, f"Regeneration heilt {healed} HP.")
+        elif blocked and had_regen:
+            self._append_effect_event(effect_events, "Regeneration blockiert: Blutung verhindert die Heilung.")
+
+    def _raise_cooldown(self, player_id: int, attack_index: int, turns: int) -> int:
+        """Verlängert eine Abklingzeit. Liefert, wie viele eigene Züge die Attacke gesperrt bleibt."""
+        cooldowns = self._cooldowns_for(player_id)
+        drops_first = 1 if self._cooldown_drops_before_next_turn(player_id) else 0
+        current = max(0, int(cooldowns.get(attack_index, 0) or 0))
+        # Eine bereite Fähigkeit verlöre die Sperre sonst schon beim Zugbeginn wieder.
+        cooldowns[attack_index] = current + max(1, int(turns or 1)) + (drops_first if current == 0 else 0)
+        return cooldowns[attack_index] - drops_first
+
+    def _missing_special_target(self, *, actor_id: int, defender_id: int, attack: dict[str, Any], attack_index: int) -> str | None:
+        """Grund, warum die Zusatzwirkung dieser Fähigkeit gerade ins Leere ginge, sonst ``None``."""
+        types = _attack_effect_types(attack)
+        if not isinstance(self.last_special_attack.get(defender_id), dict):
+            if "increase_last_enemy_special_cooldown" in types:
+                return "Es gibt noch keine gegnerische Spezialfähigkeit zum Verlängern."
+            if "copy_last_enemy_special" in types:
+                return "Es gibt noch keine gegnerische Spezialfähigkeit zum Kopieren."
+        if "reset_own_cooldown" in types and _pick_resettable_cooldown_index(
+            self._cooldowns_for(actor_id), exclude_index=attack_index
+        ) is None:
+            return "Es gibt gerade keine eigene Fähigkeit zum Zurücksetzen."
+        return None
+
+    def _with_copied_special(self, effect_events: list[str], *, defender_id: int, attack: dict[str, Any]) -> dict[str, Any]:
+        """Loki, Gedankenkontrolle: tauscht die Attacke gegen die letzte Spezialfähigkeit des Gegners."""
+        if "copy_last_enemy_special" not in _attack_effect_types(attack):
+            return attack
+        entry = self.last_special_attack.get(defender_id)
+        if not isinstance(entry, dict):
+            return attack
+        copied_name = str(entry.get("attack_name") or "die letzte Spezialfähigkeit")
+        copied = _copied_attack_from_history(entry)
+        if copied is None:
+            self._append_effect_event(effect_events, f"Gedankenkontrolle: {copied_name} lässt sich nicht kopieren.")
+            return attack
+        # Gesperrt wird Gedankenkontrolle selbst, also zählt ihre eigene Abklingzeit
+        # und nicht die der kopierten Fähigkeit.
+        for key in ("cooldown_turns", "cooldown_overrides_by_final_damage", "cooldown_from_burning_plus", "requires_reload"):
+            copied.pop(key, None)
+        if attack.get("cooldown_turns") is not None:
+            copied["cooldown_turns"] = attack["cooldown_turns"]
+        self._append_effect_event(effect_events, f"Gedankenkontrolle kopiert {copied_name}.")
+        return copied
+
+    def _status_icons(self, player_id: int) -> str:
+        return battle_state.status_icons(self.active_effects, player_id)
+
+    def _append_incoming_resolution_events(
+        self,
+        effect_events: list[str],
+        *,
+        defender_name: str,
+        raw_damage: int,
+        final_damage: int,
+        reflected_damage: int,
+        dodged: bool,
+        counter_damage: int,
+        modifier_details: dict[str, object] | None = None,
+        absorbed_before: int | None = None,
+        absorbed_after: int | None = None,
+    ) -> None:
+        defender = str(defender_name or "Verteidiger").strip() or "Verteidiger"
+        modifier_source = str((modifier_details or {}).get("source") or "").strip()
+        source_suffix = f" durch {_effect_source_name(modifier_source)}" if modifier_source else ""
+        if dodged:
+            self._append_effect_event(effect_events, f"Ausweichen{source_suffix}: Angriff vollständig verfehlt.")
+        elif final_damage < raw_damage:
+            self._append_effect_event(
+                effect_events,
+                _damage_transition_text(
+                    int(raw_damage),
+                    int(final_damage),
+                    source=modifier_source or None,
+                    context="Schutzwirkung",
+                ),
+            )
+
+        if reflected_damage > 0:
+            prefix = f"Reflexion{source_suffix}" if modifier_source else "Spiegeldimension/Reflexion"
+            self._append_effect_event(
+                effect_events,
+                f"{prefix} durch {defender}: {int(reflected_damage)} Schaden zurückgeworfen.",
+            )
+        if counter_damage > 0:
+            self._append_effect_event(effect_events, f"Konter{source_suffix} durch {defender}: {int(counter_damage)} Schaden.")
+
+        if (
+            absorbed_before is not None
+            and absorbed_after is not None
+            and int(absorbed_after) > int(absorbed_before)
+        ):
+            gained = int(absorbed_after) - int(absorbed_before)
+            self._append_effect_event(effect_events, f"Absorption{source_suffix} durch {defender}: {gained} Schaden gespeichert.")
+
+    def _resolve_attack_hit(
+        self,
+        effect_events: list[str],
+        *,
+        actor_id: int,
+        defender_id: int,
+        attack: dict[str, Any],
+        attack_index: int,
+        standard_index: int,
+        attack_name: str,
+        context: str,
+        max_only_bonus: int = 0,
+        is_reload_action: bool = False,
+        is_forced_landing: bool = False,
+    ) -> AttackOutcome:
+        """Würfelt einen Angriff aus und verrechnet ihn mit Boni, Flüchen und Schutzwirkungen.
+
+        Danach sind die HP beider Seiten aktuell. Die Effekte der Attacke legt erst
+        ``_apply_attack_effects`` an.
+        """
+        # Grundschaden und Boni, die von der Lage abhängen
+        base_damage: Any = attack.get("damage", 0)
+        damage_buff = 0
+        if self._hp_at_most_share(actor_id, attack.get("bonus_if_self_hp_below_pct")):
+            damage_buff += _maybe_int(attack.get("bonus_damage_if_condition", 0)) or 0
+        enemy_condition_met = self._hp_at_most_share(defender_id, attack.get("conditional_enemy_hp_below_pct"))
+        if enemy_condition_met and attack.get("damage_if_condition") is not None:
+            base_damage = _coerce_damage_input(attack.get("damage_if_condition"), default=0)
+        reduced_hp_cfg = attack.get("reduced_damage_if_player_hp_at_least")
+        if isinstance(reduced_hp_cfg, dict) and self._hp_for(defender_id) >= int(reduced_hp_cfg.get("hp", 0) or 0):
+            base_damage = _coerce_damage_input(reduced_hp_cfg.get("damage"), default=base_damage)
+        permanent_boost = _permanent_damage_boost_amount(self.active_effects, actor_id)
+        if permanent_boost > 0:
+            damage_buff += permanent_boost
+            self._append_effect_event(effect_events, f"Dauerhafte Schadenssteigerung aktiv: +{permanent_boost} Schaden.")
+        max_only_bonus = max(0, int(max_only_bonus or 0))
+        if max_only_bonus > 0:
+            base_damage = _apply_max_only_damage_bonus(base_damage, max_only_bonus)
+        if attack.get("add_absorbed_damage"):
+            absorbed_bonus = int(self.absorbed_damage.get(actor_id, 0) or 0)
+            damage_buff += absorbed_bonus
+            self.absorbed_damage[actor_id] = 0
+            base_min, base_max = _range_pair(base_damage)
+            base_text = str(base_min) if base_min == base_max else f"{base_min}-{base_max}"
+            self._append_effect_event(
+                effect_events,
+                f"Kinetische Entladung: Grundschaden {base_text}, durch Absorption +{absorbed_bonus}.",
+            )
+
+        # Vorbereitete Boni und Nachteile gelten nur für Angriffe, die Schaden machen
+        effective_attack = dict(attack)
+        effective_attack["damage"] = base_damage
+        attack_multiplier = 1.0
+        applied_flat_bonus_now = 0
+        force_max_damage = False
+        if _attack_has_direct_damage(effective_attack):
+            attack_penalty = _consume_attack_penalty(self.active_effects, actor_id)
+            if attack_penalty > 0:
+                damage_buff -= attack_penalty
+                self._append_effect_event(effect_events, f"Schadensmalus aktiv: -{attack_penalty} auf diesen Angriff.")
+            if self.pending_flat_bonus_uses.get(actor_id, 0) > 0:
+                flat_bonus_now = int(self.pending_flat_bonus.get(actor_id, 0))
+                damage_buff += flat_bonus_now
+                applied_flat_bonus_now = max(0, flat_bonus_now)
+                self.pending_flat_bonus_uses[actor_id] -= 1
+                if self.pending_flat_bonus_uses[actor_id] <= 0:
+                    self.pending_flat_bonus[actor_id] = 0
+                if flat_bonus_now > 0:
+                    self._append_effect_event(effect_events, f"Verstärkung aktiv: +{flat_bonus_now} Schaden auf diesen Angriff.")
+            restricted_bonus_now, restricted_bonus_effect = _consume_restricted_flat_damage_bonus(
+                self.active_effects,
+                actor_id,
+                attack,
+                attack_index=attack_index,
+                standard_index=standard_index,
+            )
+            if restricted_bonus_now > 0:
+                damage_buff += restricted_bonus_now
+                applied_flat_bonus_now += max(0, restricted_bonus_now)
+                source = str((restricted_bonus_effect or {}).get("source") or "Verstärkung")
+                self._append_effect_event(effect_events, f"{source}: +{restricted_bonus_now} Schaden auf diesen Angriff.")
+            if self.pending_multiplier_uses.get(actor_id, 0) > 0:
+                attack_multiplier = float(self.pending_multiplier.get(actor_id, 1.0) or 1.0)
+                self.pending_multiplier_uses[actor_id] -= 1
+                if self.pending_multiplier_uses[actor_id] <= 0:
+                    self.pending_multiplier[actor_id] = 1.0
+                multiplier_pct = int(round((attack_multiplier - 1.0) * 100))
+                if multiplier_pct > 0:
+                    self._append_effect_event(effect_events, f"Verstärkung aktiv: +{multiplier_pct}% Schaden auf diesen Angriff.")
+            if self.force_max_next.get(actor_id, 0) > 0:
+                force_max_damage = True
+                self.force_max_next[actor_id] -= 1
+
+        outcome = AttackOutcome(base_damage=base_damage, damage_buff=damage_buff)
+        guaranteed_hit = bool(attack.get("guaranteed_hit_if_condition") and enemy_condition_met)
+        force_min_damage = _force_min_damage_active(self.active_effects, actor_id)
+
+        # Hex-Fluch: Die Heilung wird blockiert und kostet HP, der Angriff selbst trifft
+        # normal. Wie lange der Fluch hält, zählt allein das Zugende.
+        heal_curse_effect = _find_active_effect(self.active_effects, actor_id, "heal_curse")
+        if (not is_reload_action) and heal_curse_effect is not None and _attack_has_heal_component(attack):
+            outcome.heal_block_reason = "Hex-Fluch"
+            curse_damage = max(0, _effect_int(heal_curse_effect, "damage", 0))
+            if curse_damage > 0:
+                self._apply_non_heal_damage_with_event(
+                    effect_events,
+                    actor_id,
+                    curse_damage,
+                    source=str(heal_curse_effect.get("source") or "Hex-Fluch"),
+                    self_damage=True,
+                )
+            self._append_effect_event(effect_events, "Heilung wurde durch den Hex-Fluch blockiert.")
+        elif self._is_heal_blocked_by_bleeding(actor_id):
+            outcome.heal_block_reason = "Blutung"
+
+        # Flammenwand liegt ggf. auf dem Angreifer: Ein Standardangriff verpufft (+15 Schaden),
+        # bei einer Fähigkeit heilt sich stattdessen der Anwender.
+        if is_reload_action:
+            outcome.hits = False
+            self.set_reload_needed(actor_id, attack_index, False)
+        elif _consume_interrupt_effect(self, actor_id, attack, effect_events):
+            outcome.hits = False
+        else:
+            self._roll_and_apply_damage(
+                effect_events,
+                outcome,
+                actor_id=actor_id,
+                defender_id=defender_id,
+                attack=attack,
+                attack_index=attack_index,
+                standard_index=standard_index,
+                context=context,
+                max_only_bonus=max_only_bonus,
+                attack_multiplier=attack_multiplier,
+                applied_flat_bonus_now=applied_flat_bonus_now,
+                force_max_damage=force_max_damage,
+                force_min_damage=force_min_damage,
+                guaranteed_hit=guaranteed_hit,
+            )
+
+        self_damage_value = _resolve_self_damage_value(attack.get("self_damage", 0))
+        if self_damage_value > 0:
+            self._apply_non_heal_damage_with_event(
+                effect_events,
+                actor_id,
+                self_damage_value,
+                source=f"{attack_name} / Rückstoß",
+                self_damage=True,
+            )
+        trap_self_damage = _consume_attack_self_damage_effect(
+            self.active_effects,
+            actor_id,
+            special_attack=bool((not is_forced_landing) and attack_index != standard_index),
+        )
+        if trap_self_damage > 0:
+            self._apply_non_heal_damage_with_event(
+                effect_events,
+                actor_id,
+                trap_self_damage,
+                source="Vorbereiteter Gegeneffekt",
+                self_damage=True,
+            )
+
+        self._apply_attack_heals(effect_events, outcome, actor_id=actor_id, attack=attack, attack_name=attack_name)
+        for player_id in (actor_id, defender_id):
+            self._set_hp_for(player_id, max(0, self._hp_for(player_id)))
+        return outcome
+
+    def _roll_and_apply_damage(
+        self,
+        effect_events: list[str],
+        outcome: AttackOutcome,
+        *,
+        actor_id: int,
+        defender_id: int,
+        attack: dict[str, Any],
+        attack_index: int,
+        standard_index: int,
+        context: str,
+        max_only_bonus: int,
+        attack_multiplier: float,
+        applied_flat_bonus_now: int,
+        force_max_damage: bool,
+        force_min_damage: bool,
+        guaranteed_hit: bool,
+    ) -> None:
+        ignores_defense = bool(attack.get("ignore_defense") or attack.get("ignore_shield") or attack.get("unblockable"))
+        defender_has_stealth = self.has_stealth(defender_id)
+        guaranteed_hit = guaranteed_hit or self.consume_guaranteed_hit(actor_id)
+        if guaranteed_hit:
+            self.blind_next_attack[actor_id] = 0.0
+            self.consume_confusion_if_any(actor_id)
+            self._append_effect_event(effect_events, "Dieser Angriff trifft garantiert.")
+        attack_profile = dict(attack)
+        attack_profile["damage"] = outcome.base_damage
+        _min_threshold, max_damage_threshold = _attack_total_damage_range(
+            attack_profile,
+            max_only_bonus=0,
+            flat_bonus=outcome.damage_buff,
+        )
+        blind_chance = float(self.blind_next_attack.get(actor_id, 0.0) or 0.0)
+        blind_miss = False
+        if blind_chance > 0:
+            self.blind_next_attack[actor_id] = 0.0
+            blind_miss = random.random() < blind_chance
+        confused = bool(self.confused_next_turn.get(actor_id, False))
+        if blind_miss:
+            outcome.miss_reason = f"durch Blendung ({int(round(blind_chance * 100))}% Verfehlchance)"
+            outcome.hits = False
+        elif confused and random.random() < 0.77:
+            outcome.confusion_self_damage = random.randint(15, 20) if max_damage_threshold <= 100 else random.randint(40, 60)
+            self._apply_non_heal_damage_with_event(
+                effect_events,
+                actor_id,
+                outcome.confusion_self_damage,
+                source="Verwirrung",
+                self_damage=True,
+            )
+            outcome.miss_reason = "durch Verwirrung, stattdessen Selbsttreffer"
+            outcome.hits = False
+        if confused:
+            self.consume_confusion_if_any(actor_id)
+        if not outcome.hits:
+            return
+
+        damage, outcome.is_critical, min_damage, _max_damage = self.roll_attack_damage(
+            attack,
+            outcome.base_damage,
+            outcome.damage_buff,
+            attack_multiplier,
+            force_max_damage,
+            guaranteed_hit,
+            max_only_bonus=max_only_bonus,
+        )
+        if force_min_damage:
+            damage = min_damage
+            outcome.is_critical = False
+            _consume_force_min_damage(self.active_effects, actor_id)
+        self._append_multi_hit_roll_event(effect_events)
+        if defender_has_stealth and damage > 0 and not guaranteed_hit and not ignores_defense:
+            outcome.miss_reason = "durch Tarnung"
+            outcome.hits = False
+            outcome.is_critical = False
+            self.consume_stealth(defender_id)
+            return
+        if damage <= 0:
+            outcome.is_critical = False
+            return
+
+        # Eigene Boni auf den gewürfelten Schaden
+        before_any_override = int(damage)
+        damage, any_override_effect = _consume_next_attack_damage_override(self.active_effects, actor_id, damage)
+        if any_override_effect is not None and damage != before_any_override:
+            source = str(any_override_effect.get("source") or "Effekt")
+            self._append_effect_event(effect_events, f"{source}: Angriffsschaden {before_any_override} -> {damage}.")
+        before_override = int(damage)
+        damage, override_effect = _consume_next_standard_damage_override(
+            self.active_effects,
+            actor_id,
+            attack_index=attack_index,
+            standard_index=standard_index,
+            current_damage=damage,
+        )
+        if override_effect is not None and damage != before_override:
+            source = str(override_effect.get("source") or "Effekt")
+            self._append_effect_event(effect_events, f"{source}: Standardangriff {before_override} -> {damage} Schaden.")
+        before_capped = int(damage)
+        damage, capped_bonus, capped_effect = _consume_capped_damage_multiplier(self.active_effects, actor_id, damage)
+        if capped_effect is not None and capped_bonus > 0:
+            source = str(capped_effect.get("source") or "Geheimakte")
+            self._append_effect_event(effect_events, f"{source}: Schaden {before_capped} -> {damage} (+{capped_bonus}, max. +{_effect_amount_label(capped_effect.get('max_bonus', 0))}).")
+        boost_text = _boosted_damage_effect_text(damage, attack_multiplier, applied_flat_bonus_now)
+        if boost_text:
+            self._append_effect_event(effect_events, boost_text)
+
+        # Vom Gegner auferlegte Abzüge
+        defender_hp_before = self._hp_for(defender_id)
+        reduced_damage, overflow_self_damage, outgoing_modifier = battle_state.apply_outgoing_attack_modifiers(
+            self.outgoing_attack_modifiers,
+            actor_id,
+            damage,
+        )
+        modifier_source = str((outgoing_modifier or {}).get("source") or "").strip() or None
+        if reduced_damage != damage:
+            self._append_effect_event(
+                effect_events,
+                _outgoing_reduction_effect_text(int(damage), int(reduced_damage), source=modifier_source),
+            )
+            damage = reduced_damage
+        if overflow_self_damage > 0:
+            self._apply_non_heal_damage_with_event(
+                effect_events,
+                actor_id,
+                overflow_self_damage,
+                source=_overflow_recoil_source(modifier_source),
+                self_damage=True,
+            )
+
+        # Anfälligkeit und Schutzwirkungen des Verteidigers
+        before_incoming_multiplier = int(damage)
+        damage, incoming_multiplier_effect = _consume_incoming_damage_multiplier(self.active_effects, defender_id, damage)
+        if incoming_multiplier_effect is not None and damage != before_incoming_multiplier:
+            source = str(incoming_multiplier_effect.get("source") or "Effekt")
+            self._append_effect_event(effect_events, f"{source}: Eingehender Schaden {before_incoming_multiplier} -> {damage}.")
+        incoming_bonus = _incoming_damage_bonus(self.active_effects, defender_id)
+        if incoming_bonus > 0 and damage > 0:
+            damage += incoming_bonus
+            self._append_effect_event(effect_events, f"Schadensanfälligkeit: +{incoming_bonus} eingehender Schaden.")
+        bypass_all_defense = ignores_defense or (
+            _find_active_effect(self.active_effects, defender_id, "disable_enemy_evade_and_block") is not None
+        )
+        incoming_raw_damage = int(damage)
+        absorbed_before = int(self.absorbed_damage.get(defender_id, 0) or 0)
+        final_damage, reflected_damage, dodged, counter_damage, incoming_modifier = self._resolve_incoming_modifiers_with_details(
+            defender_id,
+            damage,
+            ignore_evade=(guaranteed_hit and not self.has_airborne(defender_id)),
+            ignore_all_defense=bypass_all_defense,
+            incoming_min_damage=min_damage,
+        )
+        self._append_incoming_resolution_events(
+            effect_events,
+            defender_name=self._card_name_for(defender_id),
+            raw_damage=incoming_raw_damage,
+            final_damage=int(final_damage),
+            reflected_damage=int(reflected_damage),
+            dodged=bool(dodged),
+            counter_damage=int(counter_damage),
+            modifier_details=incoming_modifier,
+            absorbed_before=absorbed_before,
+            absorbed_after=int(self.absorbed_damage.get(defender_id, 0) or 0),
+        )
+        damage = 0 if dodged else max(0, int(final_damage))
+        if dodged:
+            readable_source = _readable_effect_source((incoming_modifier or {}).get("source"))
+            outcome.miss_reason = f"durch {readable_source}" if readable_source else "durch Ausweichen"
+            outcome.hits = False
+        else:
+            damage, reactive_reduction = _apply_reactive_evolution_reduction(self.active_effects, defender_id, damage)
+            if reactive_reduction > 0:
+                self._append_effect_event(effect_events, f"Reaktive Evolution reduziert den Treffer um {reactive_reduction}.")
+            damage = self._adjust_damage_before_shield(effect_events, actor_id=actor_id, defender_id=defender_id, damage=damage)
+            # Der Haken darf den Verteidiger heilen (Kingpin). Ab hier zählt dieser Stand.
+            defender_hp_before = self._hp_for(defender_id)
+            shield_break_counter = 0
+            if damage > 0 and not bypass_all_defense:
+                damage, shield_break_counter = _consume_shield_damage_logged(self, defender_id, damage, effect_events)
+                if shield_break_counter > 0:
+                    self._append_effect_event(effect_events, f"Schild zerbricht und verursacht {shield_break_counter} Rückschaden.")
+            if damage > 0:
+                self._apply_non_heal_damage(defender_id, damage)
+            if shield_break_counter > 0:
+                self._apply_non_heal_damage_with_event(
+                    effect_events, actor_id, shield_break_counter, source="Schildbruch", self_damage=False
+                )
+        if reflected_damage > 0:
+            self._apply_non_heal_damage_with_event(
+                effect_events, actor_id, reflected_damage, source="Reflexions-Rückschaden", self_damage=False
+            )
+        if counter_damage > 0:
+            self._apply_non_heal_damage_with_event(
+                effect_events, actor_id, counter_damage, source="Konter-Rückschaden", self_damage=False
+            )
+        self._guard_non_heal_damage_result(defender_id, defender_hp_before, context)
+        outcome.damage = int(damage)
+        if damage <= 0:
+            outcome.is_critical = False
+            return
+        hit_heal, heal_effect = _consume_attack_heal(self.active_effects, actor_id)
+        if hit_heal > 0 and outcome.heal_block_reason is None and self._hp_for(actor_id) > 0:
+            healed_now = self.heal_player(actor_id, hit_heal)
+            if healed_now > 0:
+                self._append_effect_event(effect_events, f"{str((heal_effect or {}).get('source') or 'Trefferheilung')}: Treffer heilt {healed_now} HP.")
+        self._after_hit(effect_events, actor_id=actor_id, damage=int(damage))
+
+    def _apply_attack_heals(
+        self,
+        effect_events: list[str],
+        outcome: AttackOutcome,
+        *,
+        actor_id: int,
+        attack: dict[str, Any],
+        attack_name: str,
+    ) -> None:
+        # Wer sich mit dieser Aktion selbst besiegt hat, heilt sich nicht mehr zurück.
+        if self._hp_for(actor_id) <= 0:
+            return
+        blocked = outcome.heal_block_reason is not None
+        heal_data = self._heal_data_for(actor_id, attack, attack_name)
+        if heal_data is not None:
+            if blocked:
+                self._append_effect_event(effect_events, f"Heilung blockiert: {outcome.heal_block_reason} verhindert diesen Effekt.")
+            elif random.random() <= _chance_value(attack.get("heal_chance")):
+                heal_amount = self._limit_heal(effect_events, actor_id=actor_id, amount=_random_int_from_range(heal_data))
+                healed_now = self.heal_player(actor_id, heal_amount)
+                if healed_now > 0:
+                    self._append_effect_event(effect_events, f"Heilung: +{healed_now} HP.")
+        # System-Optimierung u.ä.: bedingte Selbstheilung unter X% HP.
+        _apply_conditional_self_heal(self, actor_id, attack, effect_events, healing_disabled=blocked)
+        lifesteal_ratio = _maybe_float(attack.get("lifesteal_ratio", 0.0)) or 0.0
+        if lifesteal_ratio > 0 and outcome.hits and outcome.damage > 0 and not blocked:
+            lifesteal_heal = self.heal_player(actor_id, int(round(outcome.damage * lifesteal_ratio)))
+            if lifesteal_heal > 0:
+                self._append_effect_event(effect_events, f"Lebensraub: +{lifesteal_heal} HP.")
+
+    def _apply_attack_effects(
+        self,
+        effect_events: list[str],
+        *,
+        actor_id: int,
+        defender_id: int,
+        attack: dict[str, Any],
+        attack_index: int,
+        attack_name: str,
+        outcome: AttackOutcome,
+        is_forced_landing: bool = False,
+    ) -> tuple[bool, int | None]:
+        """Legt die Effekte einer Attacke an.
+
+        Liefert, ob Verwirrung angewendet wurde, und die Dauer des gelegten Brands
+        (für Attacken, deren Abklingzeit davon abhängt).
+        """
+        raw_effects = attack.get("effects", [])
+        effects = [effect for effect in raw_effects if isinstance(effect, dict)] if isinstance(raw_effects, list) else []
+        confusion_applied = False
+        burning_duration: int | None = None
+        for effect in effects:
+            eff_type = str(effect.get("type") or "").strip().lower()
+            if eff_type == "finisher_below_hp":
+                continue  # erst ganz am Ende, siehe unten
+            # 70% Fix-Chance für Verwirrung
+            chance = 0.7 if eff_type == "confusion" else _chance_value(effect.get("chance"))
+            if random.random() >= chance:
+                continue
+            on_self = effect.get("target", "enemy") == "self"
+            target_id = actor_id if on_self else defender_id
+            if eff_type in _CURSE_BLOCKED_HEAL_EFFECTS and (on_self or eff_type == "heal_from_target_dot"):
+                if outcome.heal_block_reason == "Hex-Fluch":
+                    self._append_effect_event(effect_events, "Heilung blockiert: Hex-Fluch verhindert diesen Heileffekt.")
+                    continue
+                if outcome.heal_block_reason is not None:
+                    self._append_effect_event(effect_events, f"Heilung blockiert: {outcome.heal_block_reason} verhindert diesen Heileffekt.")
+                    continue
+                if self._hp_for(actor_id) <= 0:
+                    continue
+            if not on_self and not outcome.hits:
+                continue
+            if not on_self and _should_block_negative_effect(self.active_effects, target_id, eff_type):
+                if _consume_status_immunity(self.active_effects, target_id):
+                    self._append_effect_event(effect_events, "Status-Immunität verhindert den negativen Effekt.")
+                continue
+            if eff_type == "stun" and _shield_has_stun_immunity(self.active_effects, target_id):
+                self._append_effect_event(effect_events, "Betäubung abgewehrt: Schild schützt vor Stun.")
+                continue
+            if _apply_word_runtime_effect(self, effect_events, eff_type=eff_type, target_id=target_id, attack_name=attack_name, effect=effect):
+                continue
+            if self._apply_mode_specific_effect(effect_events, eff_type=eff_type, target_id=target_id):
+                continue
+            turns = max(1, _maybe_int(effect.get("turns", 1)) or 1)
+            uses = max(1, _maybe_int(effect.get("uses", 1)) or 1)
+            if eff_type == "stealth":
+                self.grant_stealth(target_id)
+                self._append_effect_event(effect_events, "Schutz aktiv: Der nächste gegnerische Angriff wird geblockt.")
+            elif _is_dot_effect_type(eff_type):
+                dot_multiplier = _consume_burn_multiplier(self.active_effects, actor_id) if eff_type == "burning" else 1.0
+                duration, dot_damage = _append_dot_effect(
+                    self.active_effects,
+                    target_id=target_id,
+                    attacker_id=actor_id,
+                    effect_type=eff_type,
+                    duration=effect.get("duration"),
+                    damage=effect.get("damage"),
+                    damage_multiplier=dot_multiplier,
+                )
+                if attack.get("cooldown_from_burning_plus") is not None:
+                    burning_duration = max(burning_duration or 0, duration)
+                self._append_effect_event(effect_events, f"{_dot_label(eff_type)} aktiv: {dot_damage} Schaden für {duration} Runden.")
+            elif eff_type == "confusion":
+                self.set_confusion(target_id, actor_id)
+                confusion_applied = True
+                self._append_effect_event(effect_events, "Verwirrung wurde angewendet.")
+            elif eff_type == "stun":
+                self.stunned_next_turn[target_id] = True
+                self._append_effect_event(effect_events, "Betäubung: Der Gegner setzt den nächsten Zug aus.")
+            elif eff_type == "damage_boost":
+                _queue_flat_damage_boost(
+                    self,
+                    effect_events,
+                    target_id=target_id,
+                    applier_id=actor_id,
+                    attack_name=str(attack_name),
+                    amount=_effect_amount(effect, "amount", 0),
+                    uses=uses,
+                    effect=effect,
+                )
+            elif eff_type == "attack_heal":
+                _append_active_effect(self.active_effects, target_id, "attack_heal", actor_id, amount=effect.get("amount", 0), uses=uses, source=attack_name)
+                self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Trefferheilung aktiv: +{_effect_amount_label(effect.get('amount', 0))} HP für {uses} eigene Treffer."))
+            elif eff_type == "damage_multiplier":
+                mult = float(effect.get("multiplier", 1.0) or 1.0)
+                self.pending_multiplier[target_id] = max(self.pending_multiplier.get(target_id, 1.0), mult)
+                self.pending_multiplier_uses[target_id] = max(self.pending_multiplier_uses.get(target_id, 0), uses)
+                pct = int(round((mult - 1.0) * 100))
+                if pct > 0:
+                    self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Nächster Angriff macht +{pct}% Schaden."))
+            elif eff_type == "capped_damage_multiplier":
+                mult = max(1.0, float(effect.get("multiplier", 1.0) or 1.0))
+                _append_active_effect(
+                    self.active_effects,
+                    target_id,
+                    "capped_damage_multiplier",
+                    actor_id,
+                    multiplier=mult,
+                    max_bonus=effect.get("max_bonus", 0),
+                    uses=uses,
+                    source=attack_name,
+                )
+                self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Nächster Angriff macht +{int(round((mult - 1.0) * 100))}% Schaden, höchstens +{_effect_amount_label(effect.get('max_bonus', 0))}."))
+            elif eff_type == "next_standard_damage_override":
+                _append_active_effect(
+                    self.active_effects,
+                    target_id,
+                    "next_standard_damage_override",
+                    actor_id,
+                    turns=turns,
+                    damage=effect.get("damage", 0),
+                    source=attack_name,
+                )
+                self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Nächster Standardangriff wird auf {_effect_amount_label(effect.get('damage', 0))} Schaden gesetzt."))
+            elif eff_type == "force_max":
+                self.force_max_next[target_id] = max(self.force_max_next.get(target_id, 0), uses)
+                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Nächster Angriff verursacht Maximalschaden."))
+            elif eff_type == "guaranteed_hit":
+                self.guaranteed_hit_next[target_id] = max(self.guaranteed_hit_next.get(target_id, 0), uses)
+                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Nächster Angriff trifft garantiert."))
+            elif eff_type == "standard_lock":
+                _append_active_effect(self.active_effects, target_id, "standard_lock", actor_id, turns=turns, source=attack_name)
+                self._append_effect_event(effect_events, "Der nächste gegnerische Standardangriff ist gesperrt.")
+            elif eff_type == "status_immunity":
+                _append_active_effect(self.active_effects, target_id, "status_immunity", actor_id, turns=turns, source=attack_name)
+                self._append_effect_event(effect_events, "Status-Immunität aktiviert.")
+            elif eff_type in {"enemy_attack_self_damage", "enemy_special_self_damage", "enemy_next_special_self_damage"}:
+                amount = max(0, _effect_amount(effect, "amount", 0))
+                _append_active_effect(self.active_effects, target_id, eff_type, actor_id, turns=turns, amount=amount, source=attack_name)
+                self._append_effect_event(effect_events, f"Vorbereiteter Gegeneffekt: {amount} Selbstschaden beim passenden Angriff.")
+            elif eff_type == "counter_flat":
+                # Missionsgegner: Rückstoß beim nächsten Angriff (oder nur bei der nächsten Spezialfähigkeit).
+                amount = max(0, _effect_amount(effect, "damage", 0))
+                trap_type = "enemy_next_special_self_damage" if effect.get("only_special") else "enemy_attack_self_damage"
+                _append_active_effect(self.active_effects, target_id, trap_type, actor_id, turns=turns, amount=amount, source=attack_name)
+                self._append_effect_event(effect_events, f"Vorbereiteter Gegeneffekt: {amount} Selbstschaden beim passenden Angriff.")
+            elif eff_type == "disable_enemy_evade_and_block":
+                # Zählt am Ende der Züge des Anwenders (siehe APPLIER_TURN_DECAY_EFFECT_TYPES).
+                # Der laufende Zug zählt schon mit, deshalb +1.
+                _append_active_effect(self.active_effects, target_id, "disable_enemy_evade_and_block", actor_id, turns=turns + 1, source=attack_name)
+                self._append_effect_event(effect_events, "Gegnerische Abwehr ist kurzzeitig deaktiviert.")
+            elif eff_type == "incoming_damage_bonus":
+                amount = max(0, _effect_amount(effect, "amount", 0))
+                _append_active_effect(self.active_effects, target_id, "incoming_damage_bonus", actor_id, turns=turns + 1, amount=amount, source=attack_name)
+                self._append_effect_event(effect_events, f"Der Gegner erleidet {turns} Runde(n) lang +{amount} Schaden.")
+            elif eff_type == "remove_enemy_defenses":
+                self._remove_defenses(target_id)
+                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Vorbereitete Schutzwirkungen des Gegners sind weg."))
+            elif eff_type == "shield":
+                shield_hp = max(1, _effect_amount(effect, "hp", 1))
+                existing_shield = _shield_entry(self.active_effects, target_id)
+                if existing_shield is not None:
+                    _remove_active_effect(self.active_effects, target_id, existing_shield)
+                shield_fields: dict[str, object] = {"hp": shield_hp, "source": attack_name}
+                if effect.get("break_counter") is not None:
+                    shield_fields["break_counter"] = int(effect.get("break_counter", 0) or 0)
+                if effect.get("stun_immunity") is not None:
+                    shield_fields["stun_immunity"] = bool(effect.get("stun_immunity"))
+                if effect.get("max_hits") is not None:
+                    shield_fields["max_hits"] = int(effect.get("max_hits", 0) or 0)
+                _append_active_effect(self.active_effects, target_id, "shield", actor_id, **shield_fields)
+                self._append_effect_event(effect_events, f"Schild aktiv: {shield_hp} absorbierbarer Schaden.")
+            elif eff_type == "increase_random_enemy_cooldown":
+                target_attacks = self._attacks_for(target_id)
+                chosen_idx = _pick_random_special_index(target_attacks)
+                if chosen_idx is not None:
+                    locked = self._raise_cooldown(target_id, chosen_idx, _effect_amount(effect, "amount", 1))
+                    target_name = str(target_attacks[chosen_idx].get("name") or f"Angriff {chosen_idx + 1}")
+                    self._append_effect_event(effect_events, f"Cooldown erhöht: {target_name} ist jetzt {locked} Runde(n) gesperrt.")
+            elif eff_type == "increase_last_enemy_special_cooldown":
+                last_special = self.last_special_attack.get(target_id)
+                last_index = _maybe_int(last_special.get("attack_index")) if isinstance(last_special, dict) else None
+                if last_index is not None and last_index >= 0:
+                    bonus = max(1, _maybe_int(effect.get("amount", 1)) or 1)
+                    self._raise_cooldown(target_id, last_index, bonus)
+                    self._append_effect_event(effect_events, f"Cooldown verlängert: {str(last_special.get('attack_name') or 'letzte Spezialfähigkeit')} +{bonus}.")
+            elif eff_type == "cooldown_increase":
+                amount = max(1, _maybe_int(effect.get("amount", 1)) or 1)
+                cooldowns = self._cooldowns_for(target_id)
+                running = [idx for idx, left in cooldowns.items() if int(left or 0) > 0]
+                for idx in running:
+                    cooldowns[idx] = int(cooldowns[idx]) + amount
+                self._append_effect_event(effect_events, f"Alle laufenden Abklingzeiten verlängern sich um {amount}." if running else "Keine laufende Abklingzeit zum Verlängern.")
+            elif eff_type == "cooldown_freeze":
+                _append_active_effect(self.active_effects, target_id, "cooldown_freeze", actor_id, turns=turns, source=attack_name)
+                self._append_effect_event(effect_events, f"Abklingzeiten sinken {turns} Runde(n) lang nicht.")
+            elif eff_type == "interrupt_enemy_standard_or_heal_self":
+                _append_active_effect(
+                    self.active_effects,
+                    target_id,
+                    "interrupt_enemy_standard_or_heal_self",
+                    actor_id,
+                    turns=turns,
+                    damage=int(effect.get("damage", 0) or 0),
+                    heal=int(effect.get("heal", 0) or 0),
+                    source=attack_name,
+                )
+                self._append_effect_event(effect_events, "Flammenwand ist vorbereitet.")
+            elif eff_type == "burn_multiplier":
+                _append_active_effect(
+                    self.active_effects,
+                    target_id,
+                    "burn_multiplier",
+                    actor_id,
+                    uses=uses,
+                    multiplier=max(1.0, float(effect.get("multiplier", 1.0) or 1.0)),
+                    turns=1,
+                    source=attack_name,
+                )
+                self._append_effect_event(effect_events, "Der nächste Brand wird verstärkt.")
+            elif eff_type == "reset_own_cooldown":
+                reset_index = _pick_resettable_cooldown_index(self._cooldowns_for(actor_id), exclude_index=attack_index)
+                own_attacks = self._attacks_for(actor_id)
+                if reset_index is not None:
+                    self._cooldowns_for(actor_id).pop(reset_index, None)
+                    if 0 <= reset_index < len(own_attacks):
+                        reset_name = str(own_attacks[reset_index].get("name") or f"Angriff {reset_index + 1}")
+                        self._append_effect_event(effect_events, f"Cooldown zurückgesetzt: {reset_name} ist wieder einsatzbereit.")
+            elif eff_type == "heal_curse":
+                _append_active_effect(
+                    self.active_effects,
+                    target_id,
+                    "heal_curse",
+                    actor_id,
+                    turns=turns,
+                    damage=int(effect.get("damage", effect.get("amount", 0)) or 0),
+                    source=attack_name,
+                )
+                self._append_effect_event(effect_events, "Hex-Fluch aktiv: Heilversuche verursachen Schaden.")
+            elif eff_type == "next_attack_flat_penalty":
+                amount = _effect_amount(effect, "amount", 0)
+                _append_active_effect(self.active_effects, target_id, "next_attack_flat_penalty", actor_id, turns=turns, amount=amount, source=attack_name)
+                self._append_effect_event(
+                    effect_events,
+                    "Der nächste eigene Angriff wird geschwächt." if on_self else f"Der nächste gegnerische Angriff macht {amount} Schaden weniger.",
+                )
+            elif eff_type == "enemy_force_min_damage":
+                _append_active_effect(self.active_effects, target_id, "enemy_force_min_damage", actor_id, turns=turns, source=attack_name)
+                self._append_effect_event(effect_events, "Der nächste gegnerische Angriff verursacht nur Mindestschaden.")
+            elif eff_type == "reactive_evolution":
+                if _find_active_effect(self.active_effects, target_id, "reactive_evolution") is None:
+                    _append_active_effect(
+                        self.active_effects,
+                        target_id,
+                        "reactive_evolution",
+                        actor_id,
+                        amount=_effect_amount(effect, "amount", 0),
+                        max_stacks=int(effect.get("max_stacks", 1) or 1),
+                        stacks=0,
+                        source=attack_name,
+                    )
+                self._append_effect_event(effect_events, "Reaktive Evolution analysiert eingehende Treffer.")
+            elif eff_type == "disable_enemy_heal_if_bleeding":
+                _append_active_effect(self.active_effects, target_id, "disable_enemy_heal_if_bleeding", actor_id, turns=turns, source=attack_name)
+                self._append_effect_event(effect_events, "Blutende Gegner können vorerst nicht heilen.")
+            elif eff_type == "copy_last_enemy_special":
+                pass  # schon vor dem Angriff erledigt, siehe _with_copied_special
+            elif eff_type == "heal_from_target_dot":
+                dot_type = str(effect.get("dot_type") or "bleeding").strip().lower()
+                healed_now = self.heal_player(actor_id, _sum_target_dot_damage(self.active_effects, target_id, dot_type))
+                if healed_now > 0:
+                    self._append_effect_event(effect_events, f"Symbiontenheilung: +{healed_now} HP aus {_dot_label(dot_type)}.")
+            elif eff_type == "damage_reduction":
+                percent = float(effect.get("percent", 0.0) or 0.0)
+                self.queue_incoming_modifier(target_id, percent=percent, turns=turns, source=attack_name)
+                self._append_effect_event(
+                    effect_events,
+                    _effect_source_text(attack_name, f"Eingehender Schaden reduziert um {int(round(percent * 100))}% ({turns} Runde(n))."),
+                )
+            elif eff_type == "damage_reduction_sequence":
+                sequence = effect.get("sequence", [])
+                if isinstance(sequence, list) and sequence:
+                    for pct in sequence:
+                        self.queue_incoming_modifier(target_id, percent=float(pct or 0.0), turns=1, source=attack_name)
+                    seq_text = " -> ".join(f"{int(round(float(p) * 100))}%" for p in sequence)
+                    self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Block-Sequenz vorbereitet: {seq_text}."))
+            elif eff_type == "damage_reduction_flat":
+                amount = _effect_amount(effect, "amount", 0)
+                counter = max(0, _effect_amount(effect, "counter", 0))
+                self.queue_incoming_modifier(target_id, flat=amount, turns=turns, source=attack_name)
+                if counter > 0:
+                    for modifier in self.incoming_modifiers[target_id][-turns:]:
+                        modifier["reflect_flat"] = counter
+                counter_text = f" und kontert mit {counter}" if counter > 0 else ""
+                self._append_effect_event(
+                    effect_events,
+                    _effect_source_text(attack_name, f"Eingehender Schaden reduziert um {amount}{counter_text} ({turns} Runde(n))."),
+                )
+            elif eff_type == "enemy_next_attack_reduction_percent":
+                percent = float(effect.get("percent", 0.0) or 0.0)
+                self.queue_outgoing_attack_modifier(target_id, percent=percent, turns=turns, source=attack_name)
+                self._append_effect_event(
+                    effect_events,
+                    _effect_source_text(attack_name, f"Nächster gegnerischer Angriff: -{int(round(percent * 100))}% Schaden."),
+                )
+            elif eff_type == "enemy_next_attack_reduction_flat":
+                amount = _effect_amount(effect, "amount", 0)
+                self.queue_outgoing_attack_modifier(target_id, flat=amount, turns=turns, source=attack_name)
+                self._append_effect_event(
+                    effect_events,
+                    _effect_source_text(attack_name, f"Nächster gegnerischer Angriff: -{amount} Schaden (mit Überlauf-Rückstoß)."),
+                )
+            elif eff_type == "reflect":
+                reduce_percent = float(effect.get("reduce_percent", 0.0) or 0.0)
+                reflect_ratio = float(effect.get("reflect_ratio", 0.0) or 0.0)
+                reflect_flat = effect.get("flat", 0)
+                self.queue_incoming_modifier(
+                    target_id,
+                    percent=reduce_percent,
+                    reflect=reflect_ratio,
+                    flat=0,
+                    turns=1,
+                    source=attack_name,
+                )
+                if self.incoming_modifiers.get(target_id):
+                    self.incoming_modifiers[target_id][-1]["reflect_flat"] = reflect_flat
+                reduce_pct = int(round(max(0.0, reduce_percent) * 100))
+                reflect_pct = int(round(max(0.0, reflect_ratio) * 100))
+                flat_text = f" und {_effect_amount_label(reflect_flat)} fixer Rückschaden ausgelöst werden" if _range_pair(reflect_flat)[1] > 0 else ""
+                self._append_effect_event(
+                    effect_events,
+                    _effect_source_text(
+                        attack_name,
+                        f"Reflexion aktiv: Nächster eingehender Angriff wird um {reduce_pct}% reduziert, {reflect_pct}% des verhinderten Schadens werden zurückgeworfen{flat_text}.",
+                    ),
+                )
+            elif eff_type == "absorb_store":
+                max_store = effect.get("max_store")
+                self.queue_incoming_modifier(
+                    target_id,
+                    percent=float(effect.get("percent", 0.0) or 0.0),
+                    store_ratio=1.0,
+                    max_store=(int(max_store) if max_store is not None else None),
+                    turns=1,
+                    source=attack_name,
+                )
+                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Absorption aktiv: Verhinderter Schaden wird gespeichert."))
+            elif eff_type == "cap_damage":
+                cap_setting = effect.get("max_damage", 0)
+                if str(cap_setting).strip().lower() == "attack_min":
+                    self.queue_incoming_modifier(target_id, cap="attack_min", turns=1, source=attack_name)
+                    cap_text = "Schadenslimit aktiv: Nächster Treffer wird auf dessen Mindestschaden begrenzt."
+                else:
+                    self.queue_incoming_modifier(target_id, cap=cap_setting, turns=1, source=attack_name)
+                    cap_text = f"Schadenslimit aktiv: Maximal {_effect_amount_label(cap_setting)} Schaden beim nächsten Treffer."
+                self._append_effect_event(effect_events, _effect_source_text(attack_name, cap_text))
+            elif eff_type == "evade":
+                self.queue_incoming_modifier(target_id, evade=True, counter=effect.get("counter", 0), turns=1, source=attack_name)
+                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Ausweichen aktiv: Der nächste gegnerische Angriff verfehlt."))
+            elif eff_type == "special_lock":
+                # +1 bei Selbst-Sperre gleicht den End-of-Turn-Decrement im selben Zug aus.
+                lock_turns = turns + 1 if on_self else turns
+                self.special_lock_next_turn[target_id] = max(self.special_lock_next_turn.get(target_id, 0), lock_turns)
+                self._append_effect_event(effect_events, f"{self._card_name_for(target_id)}: Spezialfähigkeiten für {turns} Runde(n) gesperrt.")
+            elif eff_type == "blind":
+                miss_chance = float(effect.get("miss_chance", 0.5) or 0.5)
+                self.blind_next_attack[target_id] = max(self.blind_next_attack.get(target_id, 0.0), miss_chance)
+                self._append_effect_event(effect_events, f"Blendung aktiv: {int(round(miss_chance * 100))}% Verfehlchance beim nächsten Angriff.")
+            elif eff_type == "regen":
+                heal = effect.get("heal", 0)
+                self.active_effects[target_id].append({"type": "regen", "duration": turns, "heal": heal, "applier": actor_id})
+                self._append_effect_event(effect_events, f"Regeneration aktiviert: Heilt sich in den nächsten {turns} Runden jeweils um {_effect_amount_label(heal)} HP.")
+            elif eff_type == "heal":
+                healed_effect = self.heal_player(target_id, _random_int_from_range(effect.get("amount", 0)))
+                if healed_effect > 0:
+                    self._append_effect_event(effect_events, f"Heileffekt: +{healed_effect} HP.")
+            elif eff_type == "mix_heal_or_max":
+                _apply_mix_heal_or_max_effect(self, target_id, effect, effect_events)
+            elif eff_type == "delayed_defense_after_next_attack":
+                defense_mode = str(effect.get("defense", "")).strip().lower()
+                self.queue_delayed_defense(target_id, defense_mode, counter=effect.get("counter", 0), source=attack_name)
+                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Schutz vorbereitet: Wird nach dem nächsten eigenen Angriff aktiv."))
+            elif eff_type == "airborne_two_phase":
+                self.start_airborne_two_phase(
+                    target_id,
+                    effect.get("landing_damage", [20, 40]),
+                    effect_events,
+                    landing_attack=(effect.get("landing_attack") if isinstance(effect.get("landing_attack"), dict) else None),
+                    source_attack_index=attack_index if not is_forced_landing else None,
+                    cooldown_turns=_maybe_int(attack.get("cooldown_turns", 0)) or 0,
+                )
+            else:
+                logging.warning("Unbekannter Effekttyp %r bei der Attacke %r, er bewirkt nichts.", eff_type, attack_name)
+
+        # Ant-Man, Schrumpfen: kleiner, aber auch schwächer.
+        penalty = attack.get("outgoing_damage_penalty")
+        if isinstance(penalty, dict) and _effect_amount(penalty, "amount", 0) > 0:
+            penalty_turns = max(1, _maybe_int(penalty.get("turns", 1)) or 1)
+            penalty_amount = _effect_amount(penalty, "amount", 0)
+            _append_active_effect(self.active_effects, actor_id, "next_attack_flat_penalty", actor_id, turns=penalty_turns, amount=penalty_amount, source=attack_name)
+            self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Die nächsten {penalty_turns} eigenen Angriffe machen {penalty_amount} Schaden weniger."))
+
+        if outcome.hits and outcome.damage > 0:
+            for effect in effects:
+                if str(effect.get("type") or "").strip().lower() != "finisher_below_hp":
+                    continue
+                threshold = max(0, _maybe_int(effect.get("threshold", 0)) or 0)
+                if 0 < self._hp_for(defender_id) <= threshold:
+                    self._set_hp_for(defender_id, 0)
+                    self._append_effect_event(effect_events, f"Finisher: Gegner unter {threshold} HP und sofort besiegt.")
+                    break
+        return confusion_applied, burning_duration
+
+    def _remove_defenses(self, player_id: int) -> None:
+        """Entfernt alles, was den nächsten Treffer abfangen würde (Ausweichen, Schild, Tarnung ...)."""
+        self.incoming_modifiers[player_id] = [
+            # Die Flugphase bleibt: Zu ihr gehört ein fest geplanter Landungsschlag.
+            modifier for modifier in self.incoming_modifiers.get(player_id, [])
+            if str(modifier.get("source") or "").strip().lower() == "airborne"
+        ]
+        self.delayed_defense_queue[player_id] = []
+        self.consume_stealth(player_id)
+        shield = _shield_entry(self.active_effects, player_id)
+        if shield is not None:
+            _remove_active_effect(self.active_effects, player_id, shield)
+
+    def _finish_action(
+        self,
+        effect_events: list[str],
+        *,
+        actor_id: int,
+        attack: dict[str, Any],
+        attack_index: int,
+        outcome: AttackOutcome,
+        is_reload_action: bool,
+        is_forced_landing: bool,
+        burning_duration: int | None,
+    ) -> None:
+        """Zählt Sperren herunter und startet die Abklingzeit der benutzten Attacke."""
+        if self.special_lock_next_turn.get(actor_id, 0) > 0:
+            self.special_lock_next_turn[actor_id] -= 1
+        if is_reload_action or (attack_index < 0 and not is_forced_landing):
+            return
+        cooldowns = self._cooldowns_for(actor_id)
+        if is_forced_landing:
+            landing_cd_index = _maybe_int(attack.get("cooldown_attack_index"))
+            landing_cd_turns = _maybe_int(attack.get("cooldown_turns", 0)) or 0
+            if landing_cd_index is not None and landing_cd_index >= 0 and landing_cd_turns > 0:
+                cooldowns[landing_cd_index] = max(cooldowns.get(landing_cd_index, 0), landing_cd_turns)
+            return
+        if attack.get("requires_reload"):
+            self.set_reload_needed(actor_id, attack_index, True)
+        # Kartenspezifisch oder für starke Attacken
+        dynamic_cooldown_turns = _resolve_dynamic_cooldown_from_burning(attack, burning_duration)
+        custom_cooldown_turns = _resolve_final_damage_cooldown_turns(attack, outcome.damage)
+        if dynamic_cooldown_turns > 0:
+            cooldowns[attack_index] = max(cooldowns.get(attack_index, 0), dynamic_cooldown_turns)
+            bonus_for_dynamic_cd = max(0, _maybe_int(attack.get("cooldown_from_burning_plus", 0)) or 0)
+            self._append_effect_event(
+                effect_events,
+                f"Gammastrahl-Abklingzeit: {dynamic_cooldown_turns} (Effektdauer {burning_duration} + {bonus_for_dynamic_cd}).",
+            )
+        elif custom_cooldown_turns > 0:
+            if not _starts_cooldown_after_landing(attack):
+                cooldowns[attack_index] = max(cooldowns.get(attack_index, 0), custom_cooldown_turns)
+        elif battle_state.is_strong_attack(outcome.base_damage, outcome.damage_buff):
+            # Starke Attacke ohne eigene Abklingzeit: 2 Züge Pause
+            battle_state.start_attack_cooldown(cooldowns, attack_index, turns=2)
 
 
 
@@ -4352,6 +5688,21 @@ class BaseBattleView(BattleMechanicsMixin, DurableView):
         self._optional_attack_confirmations: dict[int, dict[str, object]] = {}
         return runtime_maps
 
+    async def _sync_durable_registration(self, status: str) -> None:
+        """Hält fest, ob die Kampf-Nachricht nach einem Neustart wieder Knöpfe braucht."""
+        if status != "active":
+            # Früher blieb der beendete Kampf angemeldet und verdrängte die Feedback-Nachricht.
+            # Nach einem Neustart schloss der Thread dann nie mehr von selbst.
+            await self.clear_durable_registration()
+        elif self._durable_message_id is not None:
+            await upsert_durable_view(
+                guild_id=int(self._durable_guild_id or 0),
+                channel_id=int(self._durable_channel_id or 0),
+                message_id=self._durable_message_id,
+                view_kind=self.durable_view_kind,
+                payload=self.durable_payload(),
+            )
+
     def setze_gegner_version(self, version: dict | None, guild_id: int | None = None) -> None:
         """Legt fest, mit welcher Gegner-Version der Bot diesen Kampf spielt.
 
@@ -4413,7 +5764,6 @@ class BattleView(BaseBattleView):
         self._effect_best_moments: dict[str, EffectBestMoment] = {}
         self._effect_event_history: list[EffectBestMoment] = []
         self.round_counter = 0
-        self._last_log_edit_ts = 0.0
         self.ui_needs_resend = False
         # Effekt-/Modifier-Maps + _last_damage_roll_meta/_optional_attack_confirmations
         # werden bereits oben von _init_battle_runtime_maps() gesetzt.
@@ -4452,16 +5802,6 @@ class BattleView(BaseBattleView):
     @player2_max_hp.setter
     def player2_max_hp(self, value: int) -> None:
         self._max_hp_by_player[self.player2_id] = max(0, int(value))
-
-
-
-
-
-
-
-
-
-
 
     def _effect_tag_for_event(self, text: str) -> str | None:
         normalized = str(text or "").strip().lower()
@@ -4575,6 +5915,7 @@ class BattleView(BaseBattleView):
         attacker_status_icons: str = "",
         defender_status_icons: str = "",
         effect_events: list[str] | None = None,
+        edit_message: bool = True,
     ) -> None:
         effective_critical = bool(is_critical and int(actual_damage or 0) > 0)
         entry_text, summary_line = build_battle_log_entry(
@@ -4627,8 +5968,8 @@ class BattleView(BaseBattleView):
             attacker_display,
             effect_events,
         )
-        if self.battle_log_message and not self.ui_needs_resend:
-            await self._safe_edit_battle_log(self._full_battle_log_embed)
+        if edit_message and not self.ui_needs_resend:
+            self._update_battle_log_message(self._full_battle_log_embed)
         attacker_id = int(getattr(attacker_user, "id", 0) or 0)
         defender_id = int(getattr(defender_user, "id", 0) or 0)
         await _log_event_safe(
@@ -4851,14 +6192,7 @@ class BattleView(BaseBattleView):
             status=status,
             payload=self.serialize_session_payload(),
         )
-        if self._durable_message_id is not None:
-            await upsert_durable_view(
-                guild_id=guild.id,
-                channel_id=channel_id,
-                message_id=self._durable_message_id,
-                view_kind=self.durable_view_kind,
-                payload=self.durable_payload(),
-            )
+        await self._sync_durable_registration(status)
         if was_new_session and status == "active":
             await _log_event_safe(
                 "fight_started",
@@ -5063,24 +6397,6 @@ class BattleView(BaseBattleView):
             # Fallback, damit immer zumindest die Info im Kanal ankommt.
             await sendable_channel.send(self._feedback_prompt_text(guild))
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     def apply_outgoing_attack_modifiers(self, attacker_id: int, raw_damage: int) -> tuple[int, int, dict[str, object] | None]:
         reduced_damage, overflow_self_damage, modifier_details = battle_state.apply_outgoing_attack_modifiers(
             self.outgoing_attack_modifiers,
@@ -5088,67 +6404,6 @@ class BattleView(BaseBattleView):
             raw_damage,
         )
         return reduced_damage, overflow_self_damage, modifier_details
-
-
-
-
-
-    def _append_incoming_resolution_events(
-        self,
-        effect_events: list[str],
-        *,
-        defender_name: str,
-        raw_damage: int,
-        final_damage: int,
-        reflected_damage: int,
-        dodged: bool,
-        counter_damage: int,
-        modifier_details: dict[str, object] | None = None,
-        absorbed_before: int | None = None,
-        absorbed_after: int | None = None,
-    ) -> None:
-        defender = str(defender_name or "Verteidiger").strip() or "Verteidiger"
-        modifier_source = str((modifier_details or {}).get("source") or "").strip()
-        source_suffix = f" durch {_effect_source_name(modifier_source)}" if modifier_source else ""
-        if dodged:
-            self._append_effect_event(effect_events, f"Ausweichen{source_suffix}: Angriff vollständig verfehlt.")
-        elif final_damage < raw_damage:
-            self._append_effect_event(
-                effect_events,
-                _damage_transition_text(
-                    int(raw_damage),
-                    int(final_damage),
-                    source=modifier_source or None,
-                    context="Schutzwirkung",
-                ),
-            )
-
-        if reflected_damage > 0:
-            reflect_prefix = "Spiegeldimension/Reflexion" if not modifier_source else f"Reflexion{source_suffix}"
-            if not modifier_source:
-                self._append_effect_event(
-                    effect_events,
-                    f"{reflect_prefix} durch {defender}: {int(reflected_damage)} Schaden zurückgeworfen.",
-                )
-            else:
-                self._append_effect_event(
-                    effect_events,
-                    f"Reflexion{source_suffix} durch {defender}: {int(reflected_damage)} Schaden zurückgeworfen.",
-                )
-        if counter_damage > 0:
-            self._append_effect_event(effect_events, f"Konter{source_suffix} durch {defender}: {int(counter_damage)} Schaden.")
-
-        if (
-            absorbed_before is not None
-            and absorbed_after is not None
-            and int(absorbed_after) > int(absorbed_before)
-        ):
-            gained = int(absorbed_after) - int(absorbed_before)
-            self._append_effect_event(effect_events, f"Absorption{source_suffix} durch {defender}: {gained} Schaden gespeichert.")
-
-
-    def _status_icons(self, player_id: int) -> str:
-        return battle_state.status_icons(self.active_effects, player_id)
 
     def _current_attack_infos(self) -> list[str]:
         current_card = self.player1_card if self.current_turn == self.player1_id else self.player2_card
@@ -5179,36 +6434,6 @@ class BattleView(BaseBattleView):
             else:
                 lines.append(f"• {name}: ✅ bereit")
         return lines
-
-    async def _safe_edit_battle_log(self, embed) -> None:
-        if not self.battle_log_message:
-            return
-        try:
-            last_ts = float(getattr(self, "_last_log_edit_ts", 0.0) or 0.0)
-        except Exception:
-            last_ts = 0.0
-        now = time.monotonic()
-        if now - last_ts < 0.9:
-            await asyncio.sleep(0.9 - (now - last_ts))
-        for attempt in range(2):
-            try:
-                await self.battle_log_message.edit(embed=embed)
-                self._battle_log_text_cache = str(embed.description or "")
-                self._last_log_edit_ts = time.monotonic()
-                return
-            except discord.NotFound:
-                # Kanal/Thread wurde gelöscht – weiteres Bearbeiten überspringen.
-                self.battle_log_message = None
-                return
-            except discord.Forbidden:
-                self.battle_log_message = None
-                return
-            except Exception as e:
-                if getattr(e, "status", None) == 429:
-                    await asyncio.sleep(_rate_limit_delay_from_error(e, attempt))
-                    continue
-                logging.exception("Failed to edit battle log")
-                return
 
     def is_attack_on_cooldown(self, player_id, attack_index):
         return battle_state.is_attack_on_cooldown(self.attack_cooldowns[player_id], attack_index)
@@ -5430,7 +6655,8 @@ class BattleView(BaseBattleView):
         battle_state.start_attack_cooldown(self.attack_cooldowns[player_id], attack_index, turns=2)
 
     def reduce_cooldowns(self, player_id):
-        battle_state.reduce_cooldowns(self.attack_cooldowns[player_id])
+        if not _consume_cooldown_freeze(self.active_effects, player_id):
+            battle_state.reduce_cooldowns(self.attack_cooldowns[player_id])
 
     async def init_with_buffs(self):
         player1_buffs = await get_card_buffs(self.player1_id, self.player1_card["name"])
@@ -5601,6 +6827,7 @@ class BattleView(BaseBattleView):
 
     # Blaue Buttons unten
     @ui.button(label="Abbrechen", style=discord.ButtonStyle.secondary, row=2, custom_id="battle:cancel")
+    @_ein_klick_zur_zeit
     async def cancel(self, interaction: discord.Interaction, button: ui.Button):
         if interaction.user.id in [self.player1_id, self.player2_id]:
             embed = discord.Embed(
@@ -5631,13 +6858,184 @@ class BattleView(BaseBattleView):
 
     # Entfernt: Platzhalter-Button
 
+    def _attacks_for(self, player_id: int) -> list[dict[str, Any]]:
+        card = self.player1_card if player_id == self.player1_id else self.player2_card
+        return [atk for atk in card.get("attacks", []) if isinstance(atk, dict)]
+
+    def _cooldowns_for(self, player_id: int) -> dict[int, int]:
+        return self.attack_cooldowns.setdefault(player_id, {})
+
+    def _current_battle_embed(self, guild: discord.Guild | None) -> discord.Embed:
+        return create_battle_embed(
+            self.player1_card,
+            self.player2_card,
+            self.player1_hp,
+            self.player2_hp,
+            self.current_turn,
+            _get_member_if_available(guild, self.player1_id),
+            SimpleBotUser() if self.player2_id == 0 else _get_member_if_available(guild, self.player2_id),
+            self.active_effects,
+            current_attack_infos=self._current_attack_infos(),
+            recent_log_lines=self._recent_log_lines,
+            highlight_tone=self._last_highlight_tone,
+            enemy_cooldown_lines=self._enemy_cooldown_lines(),
+        )
+
+    async def _show_battle_state(
+        self,
+        interaction: discord.Interaction,
+        message: discord.Message | None,
+        embed: discord.Embed,
+    ) -> discord.Message | None:
+        """Zeigt und speichert den neuen Stand. Liefert die Nachricht, in der der Kampf jetzt steht."""
+        if self.ui_needs_resend:
+            return await self._repost_battle_ui_if_needed(
+                interaction.channel,
+                interaction=interaction,
+                current_message=message,
+                battle_embed=embed,
+                view=self,
+                status="active",
+            )
+        if message is not None:
+            try:
+                await message.edit(embed=embed, view=self)
+            except Exception:
+                logging.warning("Kampf-Nachricht nicht bearbeitbar, sie wird neu gesendet.", exc_info=True)
+                message = None
+        if message is None:
+            message = await _safe_send_channel(interaction, interaction.channel, embed=embed, view=self)
+        if message is not None:
+            await self._persist_active(interaction.channel, message)
+        return message
+
+    async def _persist_active(self, channel: object, message: discord.Message) -> None:
+        try:
+            await self.persist_session(channel, status="active", battle_message=message)
+        except Exception:
+            logging.exception("Failed to persist running fight session")
+
+    async def _finish_fight(
+        self,
+        *,
+        channel: object,
+        guild: discord.Guild | None,
+        message: discord.Message | None,
+        interaction: discord.Interaction | None,
+        attacker_id: int,
+    ) -> None:
+        """Wertet den Kampf aus, sobald eine Seite auf 0 HP ist."""
+        if self.player1_hp <= 0 and self.player2_hp <= 0:
+            # Beide im selben Zug besiegt: Wie in Missionen gewinnt, wer angegriffen hat.
+            # Früher gewann immer der Herausforderer.
+            winner_id = attacker_id
+        else:
+            winner_id = self.player1_id if self.player2_hp <= 0 else self.player2_id
+        loser_id = self.player2_id if winner_id == self.player1_id else self.player1_id
+
+        def _side(player_id: int) -> tuple[str, str]:
+            card = self.player1_card if player_id == self.player1_id else self.player2_card
+            member = _get_member_if_available(guild, player_id)
+            mention = member.mention if member else ("Bot" if player_id == 0 else f"<@{player_id}>")
+            return mention, card["name"]
+
+        winner_mention, winner_card = _side(winner_id)
+        loser_mention, loser_card = _side(loser_id)
+
+        # Erst mit dem Ausgang werden die mitgeschriebenen Züge zum Lernen brauchbar,
+        # denn es geht darum, welche Entscheidungen zum Sieg geführt haben.
+        await move_log.setze_ausgang(self.session_id, winner_id)
+        winner_embed = self._winner_embed(winner_mention, winner_card, loser_mention, loser_card)
+        await _log_event_safe(
+            "fight_result",
+            guild_id=self._durable_guild_id,
+            channel_id=self._durable_channel_id,
+            thread_id=self._durable_channel_id,
+            session_id=self.session_id,
+            session_kind=self.session_kind,
+            actor_user_id=winner_id,
+            target_user_id=loser_id,
+            hero_name=winner_card,
+            payload={
+                "winner_id": int(winner_id or 0),
+                "winner_hero": winner_card,
+                "loser_id": int(loser_id or 0),
+                "loser_hero": loser_card,
+                "rounds": int(self.round_counter),
+            },
+        )
+        final_battle_message = message
+        if self.ui_needs_resend:
+            final_battle_message = await self._repost_battle_ui_if_needed(
+                channel,
+                interaction=interaction,
+                current_message=message,
+                battle_embed=self._thread_finished_embed(),
+                view=None,
+                status="completed",
+            )
+        elif message is not None:
+            try:
+                await message.edit(embed=self._thread_finished_embed(), view=None)
+            except Exception:
+                logging.exception("Failed to update fight thread end-state")
+        # Vor der Feedback-Nachricht speichern: Sie meldet danach ihre eigenen Knöpfe an.
+        try:
+            await self.persist_session(channel, status="completed", battle_message=final_battle_message)
+        except Exception:
+            logging.exception("Failed to persist completed fight session")
+        await self._post_winner_public(guild, channel, winner_embed)
+        try:
+            await self._send_feedback_prompt(channel, guild)
+        except Exception:
+            logging.exception("Unexpected error")
+        if should_carry_cooldowns("normal"):
+            for player_id, card in ((self.player1_id, self.player1_card), (self.player2_id, self.player2_card)):
+                _save_cooldown_carryover(
+                    "normal",
+                    player_id,
+                    str(card.get("name") or ""),
+                    [atk for atk in card.get("attacks", []) if isinstance(atk, dict)],
+                    self.attack_cooldowns.get(player_id, {}),
+                )
+        # Req. 13: Kampf beendet -> AFK-Timer entfernen.
+        if isinstance(channel, discord.Thread):
+            try:
+                await afk_tracker.delete_state(f"battle:{channel.id}")
+            except Exception:
+                logging.exception("Failed to delete battle AFK state (win)")
+        self.stop()
+
+    async def _skip_stunned_turn(self, interaction: discord.Interaction, message: discord.Message | None) -> None:
+        skipped_player_id = self.current_turn
+        opponent_id = self.player2_id if skipped_player_id == self.player1_id else self.player1_id
+        self.stunned_next_turn[skipped_player_id] = False
+        if self.airborne_pending_landing.get(opponent_id):
+            self._consume_airborne_evade_marker(opponent_id)
+        _consume_turn_end_decay_effects(self.active_effects, skipped_player_id)
+        self.current_turn = opponent_id
+        # Req. 13: Betäubungs-Aussetzer zählt als Zug -> AFK-Timer weiterschalten.
+        if self.player2_id != 0 and isinstance(interaction.channel, discord.Thread):
+            try:
+                await afk_tracker.touch_battle_turn(
+                    f"battle:{interaction.channel.id}", actor_id=skipped_player_id
+                )
+            except Exception:
+                logging.exception("Failed to advance battle AFK turn (stun)")
+        self.reduce_cooldowns(self.current_turn)
+        await self.update_attack_buttons()
+        battle_embed = self._current_battle_embed(interaction.guild)
+        battle_embed.description = (battle_embed.description or "") + "\n\n🛑 Der Gegner war betäubt und hat seinen Zug ausgesetzt."
+        message = await self._show_battle_state(interaction, message, battle_embed)
+        if self.current_turn == 0 and message is not None:
+            await self.execute_bot_attack(message)
+
+    @_ein_klick_zur_zeit
     async def execute_attack(self, interaction: discord.Interaction, attack_index: int):
-        # PvP-Zug-Orchestrierung (Mensch vs. Mensch). Grobe Pipeline – die Einzelschritte
-        # liegen im BattleMechanicsMixin: Vorprüfung (am Zug? Kampf vorbei?) → Stun/forced
-        # landing → Cooldown-Check → Schaden würfeln (roll_attack_damage) → ausgehende
-        # Modifier → eingehende Modifier (evade/reflect/counter/absorb) → Schaden anwenden
-        # → Effekt-Auflösung → Cooldown setzen, current_turn wechseln, UI/Log aktualisieren.
-        # PvE-Pendant: MissionBattleView.execute_attack (mit Boss-Hooks).
+        # Zug eines Spielers im 1v1. Zuerst kommen alle Prüfungen, die den Klick noch
+        # ablehnen können, erst danach verändert sich etwas (Regeneration, Brand ...).
+        # Treffer und Effekte rechnet der BattleMechanicsMixin ab, dort steht auch,
+        # was für alle Kampfarten gilt. PvE-Pendant: MissionBattleView.execute_attack.
         guild = interaction.guild
         message = _interaction_message_or_none(interaction)
         # Block actions if fight already ended (HP <= 0)
@@ -5654,204 +7052,90 @@ class BattleView(BaseBattleView):
         await self._sync_runtime_flags_from_session()
 
         if self.stunned_next_turn.get(self.current_turn, False):
-            self.stunned_next_turn[self.current_turn] = False
-            skipped_player_id = self.current_turn
-            airborne_owner_id = self.player2_id if skipped_player_id == self.player1_id else self.player1_id
-            if self.airborne_pending_landing.get(airborne_owner_id):
-                self._consume_airborne_evade_marker(airborne_owner_id)
-            self.current_turn = self.player2_id if self.current_turn == self.player1_id else self.player1_id
-            # Req. 13: Betäubungs-Aussetzer zählt als Zug -> AFK-Timer weiterschalten.
-            if self.player2_id != 0 and isinstance(interaction.channel, discord.Thread):
-                try:
-                    await afk_tracker.touch_battle_turn(
-                        f"battle:{interaction.channel.id}", actor_id=skipped_player_id
-                    )
-                except Exception:
-                    logging.exception("Failed to advance battle AFK turn (stun)")
-            self.reduce_cooldowns(self.current_turn)
-            await self.update_attack_buttons()
-            user1 = _get_member_if_available(guild, self.player1_id)
-            user2 = _get_member_if_available(guild, self.player2_id)
-            battle_embed = create_battle_embed(
-                self.player1_card,
-                self.player2_card,
-                self.player1_hp,
-                self.player2_hp,
-                self.current_turn,
-                user1,
-                user2,
-                self.active_effects,
-                current_attack_infos=self._current_attack_infos(),
-                recent_log_lines=self._recent_log_lines,
-                highlight_tone=self._last_highlight_tone,
-                enemy_cooldown_lines=self._enemy_cooldown_lines(),
-            )
-            battle_embed.description = (battle_embed.description or "") + "\n\n🛑 Der Gegner war betäubt und hat seinen Zug ausgesetzt."
-            if message is not None:
-                try:
-                    await message.edit(embed=battle_embed, view=self)
-                except Exception:
-                    await _safe_send_channel(interaction, interaction.channel, embed=battle_embed, view=self)
-            else:
-                await _safe_send_channel(interaction, interaction.channel, embed=battle_embed, view=self)
-            if self.current_turn == 0 and message is not None:
-                await self.execute_bot_attack(message)
+            await self._skip_stunned_turn(interaction, message)
             return
 
-        effect_events: list[str] = []
-        forced_landing_attack = self.resolve_forced_landing_if_due(self.current_turn, effect_events)
-        is_forced_landing = forced_landing_attack is not None
+        actor_id = self.current_turn
+        defender_id = self.player2_id if actor_id == self.player1_id else self.player1_id
+        current_card = self.player1_card if actor_id == self.player1_id else self.player2_card
+        attacker_card = current_card["name"]
+        defender_card = self._card_name_for(defender_id)
+        attacks = current_card.get("attacks", [{"name": "Punch", "damage": [15, 25]}])
+        standard_idx = _standard_attack_index(attacks)
 
-        # Zug-Mitschrift: Lage merken, solange sie noch die vor dem Zug ist.
-        # Geschrieben wird erst, wenn der Zug wirklich durchgeht - die
-        # Pruefungen unten koennen ihn noch ablehnen. Bei einer erzwungenen
-        # Landung gab es keine Wahl, das waere nichts zum Lernen.
-        if not is_forced_landing:
-            move_log.merke_lage(self, self.current_turn, attack_index)
-
-        current_attacks = (
-            self.player1_card.get("attacks", [])
-            if self.current_turn == self.player1_id
-            else self.player2_card.get("attacks", [])
-        )
-        standard_idx = _standard_attack_index(current_attacks)
-
-        # COOLDOWN-SYSTEM: Prüfe ob Attacke auf Cooldown ist
-        if not is_forced_landing and self.is_attack_on_cooldown(self.current_turn, attack_index):
-            await _safe_send_interaction_ephemeral(interaction, "Diese Attacke ist noch auf Cooldown!")
-            return
-
+        pending_landing = self.airborne_pending_landing.get(actor_id)
+        is_forced_landing = bool(pending_landing)
+        is_reload_action = False
         if is_forced_landing:
-            landing_slot = _maybe_int(forced_landing_attack.get("cooldown_attack_index"))
-            if landing_slot is not None and 0 <= int(landing_slot) < 4 and int(landing_slot) != int(attack_index):
+            landing_data = _dict_str_any(pending_landing.get("attack"))
+            landing_slot = _maybe_int(landing_data.get("cooldown_attack_index"))
+            if landing_slot is not None and 0 <= landing_slot < 4 and landing_slot != int(attack_index):
                 await _safe_send_interaction_ephemeral(
                     interaction,
-                    f"Diese Runde ist nur {str(forced_landing_attack.get('name') or 'Landungsschlag')} im ursprünglichen Slot verfügbar.",
+                    f"Diese Runde ist nur {str(landing_data.get('name') or 'Landungsschlag')} im ursprünglichen Slot verfügbar.",
                 )
                 return
-
-        if (not is_forced_landing) and self.special_lock_next_turn.get(self.current_turn, 0) > 0 and attack_index != standard_idx:
-            standard_attack = current_attacks[standard_idx] if 0 <= standard_idx < len(current_attacks) else {"name": "Standardangriff"}
-            await _safe_send_interaction_ephemeral(
-                interaction,
-                f"Diese Runde ist nur der Standardangriff {str(standard_attack.get('name') or 'Standardangriff')} erlaubt.",
-            )
-            return
-        if (not is_forced_landing) and attack_index == standard_idx and _find_active_effect(self.active_effects, self.current_turn, "standard_lock"):
-            await _safe_send_interaction_ephemeral(interaction, "Dein Standardangriff ist in dieser Runde gesperrt.")
-            return
-
-        # Bestimme Angreifer und Verteidiger zuerst
-        if self.current_turn == self.player1_id:
-            attacker_card = self.player1_card["name"]
-            defender_card = self.player2_card["name"]
-            attacker_user = _get_member_if_available(guild, self.player1_id)
-            defender_user = _get_member_if_available(guild, self.player2_id)
-            defender_id = self.player2_id
         else:
-            attacker_card = self.player2_card["name"]
-            defender_card = self.player1_card["name"]
-            attacker_user = _get_member_if_available(guild, self.player2_id)
-            defender_user = _get_member_if_available(guild, self.player1_id)
-            defender_id = self.player1_id
+            if not 0 <= attack_index < len(attacks):
+                await _safe_send_interaction_ephemeral(interaction, "Ungültiger Angriff!")
+                return
+            if self.is_attack_on_cooldown(actor_id, attack_index):
+                await _safe_send_interaction_ephemeral(interaction, "Diese Attacke ist noch auf Cooldown!")
+                return
+            if self.special_lock_next_turn.get(actor_id, 0) > 0 and attack_index != standard_idx:
+                standard_attack = attacks[standard_idx] if 0 <= standard_idx < len(attacks) else {"name": "Standardangriff"}
+                await _safe_send_interaction_ephemeral(
+                    interaction,
+                    f"Diese Runde ist nur der Standardangriff {str(standard_attack.get('name') or 'Standardangriff')} erlaubt.",
+                )
+                return
+            if attack_index == standard_idx and _find_active_effect(self.active_effects, actor_id, "standard_lock"):
+                await _safe_send_interaction_ephemeral(interaction, "Dein Standardangriff ist in dieser Runde gesperrt.")
+                return
+            attack = attacks[attack_index]
+            is_reload_action = bool(attack.get("requires_reload") and self.is_reload_needed(actor_id, attack_index))
+            missing_target = None if is_reload_action else self._missing_special_target(
+                actor_id=actor_id, defender_id=defender_id, attack=attack, attack_index=attack_index
+            )
+            if missing_target and not await _require_optional_attack_confirmation(
+                self,
+                interaction,
+                player_id=actor_id,
+                attack_index=attack_index,
+                attack_name=str(attack.get("name") or ""),
+                reason_text=missing_target,
+            ):
+                return
 
-        # Regeneration tickt beim Start des eigenen Zuges
-        regen_heal = self.apply_regen_tick(self.current_turn)
-        if regen_heal > 0:
-            self._append_effect_event(effect_events, f"Regeneration heilt {regen_heal} HP.")
+        damage_max_bonus = 0
+        if not is_forced_landing:
+            for buff_type, attack_number, buff_amount in await get_card_buffs(actor_id, current_card["name"]):
+                if buff_type == "damage" and attack_number == (attack_index + 1):
+                    damage_max_bonus += buff_amount
 
-        # Bereits liegende DoT-Effekte des Angreifers ticken vor dem Angriff.
+        # Ab hier gilt der Zug.
+        effect_events: list[str] = []
+        if is_forced_landing:
+            attack = self.resolve_forced_landing_if_due(actor_id, effect_events)
+        else:
+            # Zug-Mitschrift: Lage merken, solange sie noch die vor dem Zug ist. Bei einer
+            # erzwungenen Landung gab es keine Wahl, das wäre nichts zum Lernen.
+            move_log.merke_lage(self, actor_id, attack_index)
+        attack_name = str(attack.get("reload_name") or "Nachladen") if is_reload_action else attack["name"]
+
+        # Regeneration tickt beim Start des eigenen Zuges, bereits liegende
+        # Schaden-über-Zeit-Effekte des Angreifers vor dem Angriff.
+        self._regen_tick_with_event(actor_id, effect_events)
         pre_burn_total, dot_tick_events = _apply_dot_ticks_for_applier(
             self.active_effects,
             target_id=defender_id,
-            applier_id=self.current_turn,
+            applier_id=actor_id,
             damage_callback=(lambda amount: self._apply_non_heal_damage(defender_id, amount)),
         )
         for event_text in dot_tick_events:
             self._append_effect_event(effect_events, event_text)
-
-        # Hole aktuelle Karte und Angriff
-        current_card = self.player1_card if self.current_turn == self.player1_id else self.player2_card
-        attacks = current_card.get("attacks", [{"name": "Punch", "damage": [15, 25]}])
-        if (not is_forced_landing) and attack_index >= len(attacks):
-            await _safe_send_interaction_ephemeral(interaction, "Ungültiger Angriff!")
-            return
-        # Vor DB/weiterer Logik früh defern, damit Interaction nicht abläuft.
-        await _safe_defer_interaction(interaction)
-        damage_buff = 0
-        damage_max_bonus = 0
-        if is_forced_landing:
-            attack = forced_landing_attack
-            base_damage = attack["damage"]
-            is_reload_action = False
-            attack_name = attack["name"]
-        else:
-            attack = attacks[attack_index]
-            base_damage = attack["damage"]
-            is_reload_action = bool(attack.get("requires_reload") and self.is_reload_needed(self.current_turn, attack_index))
-            attack_name = str(attack.get("reload_name") or "Nachladen") if is_reload_action else attack["name"]
-
-            # NEUES BUFF-SYSTEM: Hole User-spezifische Damage-Buffs
-            card_buffs = await get_card_buffs(self.current_turn, current_card["name"])
-            for buff_type, attack_number, buff_amount in card_buffs:
-                if buff_type == "damage" and attack_number == (attack_index + 1):
-                    damage_max_bonus += buff_amount
-
-        attack_effect_types = {
-            str(effect.get("type") or "").strip().lower()
-            for effect in attack.get("effects", [])
-            if isinstance(effect, dict)
-        }
-        last_enemy_special_entry = self.last_special_attack.get(defender_id)
-        reset_cooldown_index: int | None = None
-        if (not is_forced_landing) and (not is_reload_action):
-            if "increase_last_enemy_special_cooldown" in attack_effect_types and not isinstance(last_enemy_special_entry, dict):
-                confirmed = await _require_optional_attack_confirmation(
-                    self,
-                    interaction,
-                    player_id=self.current_turn,
-                    attack_index=attack_index,
-                    attack_name=str(attack_name),
-                    reason_text="Es gibt noch keine gegnerische Spezialfähigkeit zum Verlängern.",
-                )
-                if not confirmed:
-                    return
-            if "copy_last_enemy_special" in attack_effect_types and not isinstance(last_enemy_special_entry, dict):
-                confirmed = await _require_optional_attack_confirmation(
-                    self,
-                    interaction,
-                    player_id=self.current_turn,
-                    attack_index=attack_index,
-                    attack_name=str(attack_name),
-                    reason_text="Es gibt noch keine gegnerische Spezialfähigkeit zum Kopieren.",
-                )
-                if not confirmed:
-                    return
-            if "reset_own_cooldown" in attack_effect_types:
-                reset_cooldown_index = _pick_resettable_cooldown_index(
-                    self.attack_cooldowns[self.current_turn],
-                    exclude_index=attack_index,
-                )
-                if reset_cooldown_index is None:
-                    confirmed = await _require_optional_attack_confirmation(
-                        self,
-                        interaction,
-                        player_id=self.current_turn,
-                        attack_index=attack_index,
-                        attack_name=str(attack_name),
-                        reason_text="Es gibt gerade keine eigene Fähigkeit zum Zurücksetzen.",
-                    )
-                    if not confirmed:
-                        return
-            if "copy_last_enemy_special" in attack_effect_types and isinstance(last_enemy_special_entry, dict):
-                copied_attack = _copied_attack_from_history(last_enemy_special_entry)
-                if copied_attack is not None:
-                    attack = copied_attack
-                    base_damage = copied_attack.get("damage", base_damage)
-                    self._append_effect_event(
-                        effect_events,
-                        f"Gedankenkontrolle kopiert {str(last_enemy_special_entry.get('attack_name') or 'die letzte Spezialfähigkeit')}.",
-                    )
+        if not is_forced_landing and not is_reload_action:
+            attack = self._with_copied_special(effect_events, defender_id=defender_id, attack=attack)
 
         action_type = _attack_kind_label(
             attack,
@@ -5860,900 +7144,89 @@ class BattleView(BaseBattleView):
             is_reload_action=is_reload_action,
             is_forced_landing=is_forced_landing,
         )
-        miss_reason: str | None = None
-
-        attacker_hp = self._hp_for(self.current_turn)
-        attacker_max_hp = self._max_hp_for(self.current_turn)
-        defender_hp = self._hp_for(defender_id)
-        defender_max_hp = self._max_hp_for(defender_id)
-
-        conditional_self_pct = _maybe_float(attack.get("bonus_if_self_hp_below_pct"))
-        conditional_self_bonus = _maybe_int(attack.get("bonus_damage_if_condition", 0)) or 0
-        if conditional_self_pct is not None and attacker_hp <= int(attacker_max_hp * conditional_self_pct):
-            damage_buff += conditional_self_bonus
-
-        conditional_enemy_triggered = False
-        conditional_enemy_pct = _maybe_float(attack.get("conditional_enemy_hp_below_pct"))
-        if conditional_enemy_pct is not None and defender_hp <= int(defender_max_hp * conditional_enemy_pct):
-            conditional_enemy_triggered = True
-            damage_if_condition = attack.get("damage_if_condition")
-            base_damage = _coerce_damage_input(damage_if_condition, default=0)
-        if damage_max_bonus > 0:
-            base_damage = _apply_max_only_damage_bonus(base_damage, damage_max_bonus)
-
-        if attack.get("add_absorbed_damage"):
-            absorbed_bonus = int(self.absorbed_damage.get(self.current_turn, 0) or 0)
-            damage_buff += absorbed_bonus
-            self.absorbed_damage[self.current_turn] = 0
-            base_min, base_max = _range_pair(base_damage)
-            base_text = str(base_min) if base_min == base_max else f"{base_min}-{base_max}"
-            self._append_effect_event(
-                effect_events,
-                f"Kinetische Entladung: Grundschaden {base_text}, durch Absorption +{absorbed_bonus}.",
-            )
-        attack_penalty = _consume_attack_penalty(self.active_effects, self.current_turn)
-        if attack_penalty > 0:
-            damage_buff -= attack_penalty
-            self._append_effect_event(effect_events, f"Schadensmalus aktiv: -{attack_penalty} auf diesen Angriff.")
-
-        effective_attack = dict(attack)
-        effective_attack["damage"] = base_damage
-        is_damaging_attack = _attack_has_direct_damage(effective_attack)
-        attack_multiplier = 1.0
-        applied_flat_bonus_now = 0
-        force_max_damage = False
-        if is_damaging_attack:
-            if self.pending_flat_bonus_uses.get(self.current_turn, 0) > 0:
-                flat_bonus_now = int(self.pending_flat_bonus.get(self.current_turn, 0))
-                damage_buff += flat_bonus_now
-                applied_flat_bonus_now = max(0, flat_bonus_now)
-                self.pending_flat_bonus_uses[self.current_turn] -= 1
-                if self.pending_flat_bonus_uses[self.current_turn] <= 0:
-                    self.pending_flat_bonus[self.current_turn] = 0
-                if flat_bonus_now > 0:
-                    self._append_effect_event(effect_events, f"Verstärkung aktiv: +{flat_bonus_now} Schaden auf diesen Angriff.")
-            restricted_bonus_now, restricted_bonus_effect = _consume_restricted_flat_damage_bonus(
-                self.active_effects,
-                self.current_turn,
-                attack,
-                attack_index=attack_index,
-                standard_index=standard_idx,
-            )
-            if restricted_bonus_now > 0:
-                damage_buff += restricted_bonus_now
-                applied_flat_bonus_now += max(0, restricted_bonus_now)
-                source = str((restricted_bonus_effect or {}).get("source") or "Verstärkung")
-                self._append_effect_event(effect_events, f"{source}: +{restricted_bonus_now} Schaden auf diesen Angriff.")
-            if self.pending_multiplier_uses.get(self.current_turn, 0) > 0:
-                attack_multiplier = float(self.pending_multiplier.get(self.current_turn, 1.0) or 1.0)
-                self.pending_multiplier_uses[self.current_turn] -= 1
-                if self.pending_multiplier_uses[self.current_turn] <= 0:
-                    self.pending_multiplier[self.current_turn] = 1.0
-                multiplier_pct = int(round((attack_multiplier - 1.0) * 100))
-                if multiplier_pct > 0:
-                    self._append_effect_event(effect_events, f"Verstärkung aktiv: +{multiplier_pct}% Schaden auf diesen Angriff.")
-            if self.force_max_next.get(self.current_turn, 0) > 0:
-                force_max_damage = True
-                self.force_max_next[self.current_turn] -= 1
-
-        guaranteed_hit = bool(attack.get("guaranteed_hit_if_condition") and conditional_enemy_triggered)
-        force_min_damage = _force_min_damage_active(self.active_effects, self.current_turn)
-        # Hex-Fluch: Heilung wird blockiert, der Angriff selbst trifft aber normal
-        # (inkl. Schaden und Cooldown). Zusätzlich erleidet der Verfluchte den
-        # festen Fluch-Selbstschaden. ``heal_blocked_by_curse`` gated unten alle
-        # Heilquellen dieses Angriffs.
-        heal_blocked_by_curse = False
-        heal_curse_effect = _find_active_effect(self.active_effects, self.current_turn, "heal_curse")
-        if (not is_reload_action) and heal_curse_effect is not None and _attack_has_heal_component(attack):
-            heal_blocked_by_curse = True
-            curse_damage = max(0, _effect_int(heal_curse_effect, "damage", 0))
-            curse_source = str(heal_curse_effect.get("source") or "Hex-Fluch")
-            turns_left = max(0, _effect_int(heal_curse_effect, "turns", 1) - 1)
-            heal_curse_effect["turns"] = turns_left
-            if turns_left <= 0:
-                _remove_active_effect(self.active_effects, self.current_turn, heal_curse_effect)
-            if curse_damage > 0:
-                self._apply_non_heal_damage_with_event(
-                    effect_events,
-                    self.current_turn,
-                    curse_damage,
-                    source=curse_source,
-                    self_damage=True,
-                )
-            self._append_effect_event(effect_events, "Heilung wurde durch den Hex-Fluch blockiert.")
-
-        # Manual reload action: spend turn to load the shot again.
-        # Flammenwand (interrupt_enemy_standard_or_heal_self) liegt ggf. auf dem
-        # Angreifer: Standardangriff -> abgebrochen (+15 Schaden), Fähigkeit -> Caster heilt 12.
-        attack_interrupted = (not is_reload_action) and _consume_interrupt_effect(self, self.current_turn, attack, effect_events)
-        attack_hits_enemy = True
-        self_damage = 0
-        if is_reload_action:
-            actual_damage = 0
-            is_critical = False
-            attack_hits_enemy = False
-            self.set_reload_needed(self.current_turn, attack_index, False)
-        elif attack_interrupted:
-            actual_damage = 0
-            is_critical = False
-            attack_hits_enemy = False
-        else:
-            min_damage = 0
-            max_damage = 0
-            defender_has_stealth = self.has_stealth(defender_id)
-            guaranteed_hit = guaranteed_hit or self.consume_guaranteed_hit(self.current_turn)
-            if guaranteed_hit:
-                self.blind_next_attack[self.current_turn] = 0.0
-                self.consume_confusion_if_any(self.current_turn)
-                self._append_effect_event(effect_events, "Dieser Angriff trifft garantiert.")
-            current_attack_profile = dict(attack)
-            current_attack_profile["damage"] = base_damage
-            _min_threshold_damage, max_damage_threshold = _attack_total_damage_range(
-                current_attack_profile,
-                max_only_bonus=0,
-                flat_bonus=damage_buff,
-            )
-            blind_chance = float(self.blind_next_attack.get(self.current_turn, 0.0) or 0.0)
-            blind_miss = False
-            if blind_chance > 0:
-                self.blind_next_attack[self.current_turn] = 0.0
-                blind_miss = random.random() < blind_chance
-            # CONFUSION: Falls Angreifer verwirrt ist, 77% Selbstschaden, 23% normaler Treffer
-            if blind_miss:
-                miss_reason = f"durch Blendung ({int(round(blind_chance * 100))}% Verfehlchance)"
-                actual_damage = 0
-                is_critical = False
-                attack_hits_enemy = False
-                if self.confused_next_turn.get(self.current_turn, False):
-                    self.consume_confusion_if_any(self.current_turn)
-            elif self.confused_next_turn.get(self.current_turn, False):
-                if random.random() < 0.77:
-                    # Selbstschaden anstatt Gegner-Schaden
-                    self_damage = random.randint(15, 20) if max_damage_threshold <= 100 else random.randint(40, 60)
-                    self._apply_non_heal_damage_with_event(
-                        effect_events,
-                        self.current_turn,
-                        self_damage,
-                        source="Verwirrung",
-                        self_damage=True,
-                    )
-                    miss_reason = "durch Verwirrung, stattdessen Selbsttreffer"
-                    actual_damage = 0
-                    is_critical = False
-                    attack_hits_enemy = False
-                else:
-                    # Angriff geht normal durch
-                    actual_damage, is_critical, min_damage, max_damage = self.roll_attack_damage(
-                        attack,
-                        base_damage,
-                        damage_buff,
-                        attack_multiplier,
-                        force_max_damage,
-                        guaranteed_hit,
-                    )
-                    if force_min_damage:
-                        actual_damage = min_damage
-                        is_critical = False
-                        _consume_force_min_damage(self.active_effects, self.current_turn)
-                    self._append_multi_hit_roll_event(effect_events)
-                    if (
-                        defender_has_stealth
-                        and actual_damage > 0
-                        and not guaranteed_hit
-                        and not bool(attack.get("ignore_defense") or attack.get("ignore_shield") or attack.get("unblockable"))
-                    ):
-                        actual_damage = 0
-                        is_critical = False
-                        attack_hits_enemy = False
-                        miss_reason = "durch Tarnung"
-                        self.consume_stealth(defender_id)
-                # Confusion verbraucht und UI-Icon entfernen
-                self.consume_confusion_if_any(self.current_turn)
-            else:
-                # Normaler Angriff
-                actual_damage, is_critical, min_damage, max_damage = self.roll_attack_damage(
-                    attack,
-                    base_damage,
-                    damage_buff,
-                    attack_multiplier,
-                    force_max_damage,
-                    guaranteed_hit,
-                )
-                if force_min_damage:
-                    actual_damage = min_damage
-                    is_critical = False
-                    _consume_force_min_damage(self.active_effects, self.current_turn)
-                self._append_multi_hit_roll_event(effect_events)
-                if (
-                    defender_has_stealth
-                    and actual_damage > 0
-                    and not guaranteed_hit
-                    and not bool(attack.get("ignore_defense") or attack.get("ignore_shield") or attack.get("unblockable"))
-                ):
-                    actual_damage = 0
-                    is_critical = False
-                    attack_hits_enemy = False
-                    miss_reason = "durch Tarnung"
-                    self.consume_stealth(defender_id)
-
-            if attack_hits_enemy and actual_damage > 0:
-                before_override = int(actual_damage)
-                actual_damage, override_effect = _consume_next_standard_damage_override(
-                    self.active_effects,
-                    self.current_turn,
-                    attack_index=attack_index,
-                    standard_index=standard_idx,
-                    current_damage=actual_damage,
-                )
-                if override_effect is not None and actual_damage != before_override:
-                    source = str(override_effect.get("source") or "Effekt")
-                    self._append_effect_event(effect_events, f"{source}: Standardangriff {before_override} -> {actual_damage} Schaden.")
-                before_capped = int(actual_damage)
-                actual_damage, capped_bonus, capped_effect = _consume_capped_damage_multiplier(self.active_effects, self.current_turn, actual_damage)
-                if capped_effect is not None and capped_bonus > 0:
-                    source = str(capped_effect.get("source") or "Geheimakte")
-                    self._append_effect_event(effect_events, f"{source}: Schaden {before_capped} -> {actual_damage} (+{capped_bonus}, max. +{_effect_amount_label(capped_effect.get('max_bonus', 0))}).")
-                boost_text = _boosted_damage_effect_text(actual_damage, attack_multiplier, applied_flat_bonus_now)
-                if boost_text:
-                    self._append_effect_event(effect_events, boost_text)
-                defender_hp_before = self._hp_for(defender_id)
-                reduced_damage, overflow_self_damage, outgoing_modifier = self.apply_outgoing_attack_modifiers(
-                    self.current_turn,
-                    actual_damage,
-                )
-                if reduced_damage != actual_damage:
-                    modifier_source = str((outgoing_modifier or {}).get("source") or "").strip()
-                    self._append_effect_event(
-                        effect_events,
-                        _outgoing_reduction_effect_text(
-                            int(actual_damage),
-                            int(reduced_damage),
-                            source=modifier_source or None,
-                        ),
-                    )
-                    actual_damage = reduced_damage
-                if overflow_self_damage > 0:
-                    modifier_source = str((outgoing_modifier or {}).get("source") or "").strip()
-                    self._apply_non_heal_damage_with_event(
-                        effect_events,
-                        self.current_turn,
-                        overflow_self_damage,
-                        source=_overflow_recoil_source(modifier_source or None),
-                        self_damage=True,
-                    )
-                if actual_damage <= 0:
-                    is_critical = False
-                incoming_bonus = _incoming_damage_bonus(self.active_effects, defender_id)
-                if incoming_bonus > 0 and actual_damage > 0:
-                    actual_damage += incoming_bonus
-                    self._append_effect_event(effect_events, f"Schadensanfälligkeit: +{incoming_bonus} eingehender Schaden.")
-
-                bypass_all_defense = bool(
-                    attack.get("ignore_defense")
-                    or attack.get("ignore_shield")
-                    or attack.get("unblockable")
-                    or _find_active_effect(self.active_effects, defender_id, "disable_enemy_evade_and_block")
-                )
-                incoming_raw_damage = int(actual_damage)
-                absorbed_before = int(self.absorbed_damage.get(defender_id, 0) or 0)
-                final_damage, reflected_damage, dodged, counter_damage, incoming_modifier = self._resolve_incoming_modifiers_with_details(
-                    defender_id,
-                    actual_damage,
-                    ignore_evade=(guaranteed_hit and not self.has_airborne(defender_id)),
-                    ignore_all_defense=bypass_all_defense,
-                    incoming_min_damage=min_damage,
-                )
-                absorbed_after = int(self.absorbed_damage.get(defender_id, 0) or 0)
-                self._append_incoming_resolution_events(
-                    effect_events,
-                    defender_name=defender_card,
-                    raw_damage=incoming_raw_damage,
-                    final_damage=int(final_damage),
-                    reflected_damage=int(reflected_damage),
-                    dodged=bool(dodged),
-                    counter_damage=int(counter_damage),
-                    modifier_details=incoming_modifier,
-                    absorbed_before=absorbed_before,
-                    absorbed_after=absorbed_after,
-                )
-                if dodged:
-                    readable_source = _readable_effect_source((incoming_modifier or {}).get("source"))
-                    miss_reason = f"durch {readable_source}" if readable_source else "durch Ausweichen"
-                    actual_damage = 0
-                    attack_hits_enemy = False
-                    is_critical = False
-                else:
-                    actual_damage = max(0, int(final_damage))
-                    actual_damage, reactive_reduction = _apply_reactive_evolution_reduction(
-                        self.active_effects,
-                        defender_id,
-                        actual_damage,
-                    )
-                    if reactive_reduction > 0:
-                        self._append_effect_event(effect_events, f"Reaktive Evolution reduziert den Treffer um {reactive_reduction}.")
-                    shield_break_counter = 0
-                    if actual_damage > 0 and not bypass_all_defense:
-                        actual_damage, shield_break_counter = _consume_shield_damage_logged(
-                            self,
-                            defender_id,
-                            actual_damage,
-                            effect_events,
-                        )
-                        if shield_break_counter > 0:
-                            self._append_effect_event(effect_events, f"Schild zerbricht und verursacht {shield_break_counter} Rückschaden.")
-                    if actual_damage > 0:
-                        self._apply_non_heal_damage(defender_id, actual_damage)
-                    else:
-                        is_critical = False
-                    if shield_break_counter > 0:
-                        self._apply_non_heal_damage_with_event(
-                            effect_events,
-                            self.current_turn,
-                            shield_break_counter,
-                            source="Schildbruch",
-                            self_damage=False,
-                        )
-                if reflected_damage > 0:
-                    self._apply_non_heal_damage_with_event(
-                        effect_events,
-                        self.current_turn,
-                        reflected_damage,
-                        source="Reflexions-Rückschaden",
-                        self_damage=False,
-                    )
-                if counter_damage > 0:
-                    self._apply_non_heal_damage_with_event(
-                        effect_events,
-                        self.current_turn,
-                        counter_damage,
-                        source="Konter-Rückschaden",
-                        self_damage=False,
-                    )
-                self._guard_non_heal_damage_result(defender_id, defender_hp_before, "pvp_player_attack")
-                hit_heal, heal_effect = _consume_attack_heal(self.active_effects, self.current_turn)
-                if hit_heal > 0 and not heal_blocked_by_curse:
-                    healed_now = self.heal_player(self.current_turn, hit_heal)
-                    if healed_now > 0:
-                        self._append_effect_event(effect_events, f"{str((heal_effect or {}).get('source') or 'Trefferheilung')}: Treffer heilt {healed_now} HP.")
-            if not attack_hits_enemy or int(actual_damage or 0) <= 0:
-                is_critical = False
-
-        self_damage_value = _resolve_self_damage_value(attack.get("self_damage", 0))
-        if self_damage_value > 0:
-            self._apply_non_heal_damage_with_event(
-                effect_events,
-                self.current_turn,
-                self_damage_value,
-                source=f"{attack_name} / Rückstoß",
-                self_damage=True,
-            )
-
-        trap_self_damage = _consume_attack_self_damage_effect(
-            self.active_effects,
-            self.current_turn,
-            special_attack=bool((not is_forced_landing) and attack_index != standard_idx),
+        outcome = self._resolve_attack_hit(
+            effect_events,
+            actor_id=actor_id,
+            defender_id=defender_id,
+            attack=attack,
+            attack_index=attack_index,
+            standard_index=standard_idx,
+            attack_name=str(attack_name),
+            context="pvp_player_attack",
+            max_only_bonus=damage_max_bonus,
+            is_reload_action=is_reload_action,
+            is_forced_landing=is_forced_landing,
         )
-        if trap_self_damage > 0:
-            self._apply_non_heal_damage_with_event(
-                effect_events,
-                self.current_turn,
-                trap_self_damage,
-                source="Vorbereiteter Gegeneffekt",
-                self_damage=True,
-            )
-
-        heal_data = attack.get("heal")
-        healing_disabled_by_bleed = bool(_find_active_effect(self.active_effects, self.current_turn, "disable_enemy_heal_if_bleeding")) and _sum_target_dot_damage(
-            self.active_effects,
-            self.current_turn,
-            "bleeding",
-        ) > 0
-        healing_disabled = healing_disabled_by_bleed or heal_blocked_by_curse
-        if heal_data is not None:
-            if healing_disabled:
-                block_reason = "Hex-Fluch" if heal_blocked_by_curse else "Blutung"
-                self._append_effect_event(effect_events, f"Heilung blockiert: {block_reason} verhindert diesen Effekt.")
-            else:
-                heal_chance = _maybe_float(attack.get("heal_chance", 1.0)) or 1.0
-                if random.random() <= heal_chance:
-                    heal_amount = _random_int_from_range(heal_data)
-                    healed_now = self.heal_player(self.current_turn, heal_amount)
-                    if healed_now > 0:
-                        self._append_effect_event(effect_events, f"Heilung: +{healed_now} HP.")
-
-        # System-Optimierung u.ä.: bedingte Selbstheilung unter X% HP.
-        _apply_conditional_self_heal(self, self.current_turn, attack, effect_events, healing_disabled=healing_disabled)
-
-        lifesteal_ratio = _maybe_float(attack.get("lifesteal_ratio", 0.0)) or 0.0
-        if lifesteal_ratio > 0 and attack_hits_enemy and actual_damage > 0 and not healing_disabled:
-            lifesteal_heal = self.heal_player(self.current_turn, int(round(actual_damage * lifesteal_ratio)))
-            if lifesteal_heal > 0:
-                self._append_effect_event(effect_events, f"Lebensraub: +{lifesteal_heal} HP.")
-
-        # HP nicht unter 0
-        self.player1_hp = max(0, self.player1_hp)
-        self.player2_hp = max(0, self.player2_hp)
-
-        # KAMPF-LOG SYSTEM: (wir loggen nach Effektanwendung, damit Verwirrung inline stehen kann)
         self.round_counter += 1
-
-        if not is_reload_action:
-            self.activate_delayed_defense_after_attack(
-                self.current_turn,
-                effect_events,
-                attack_landed=bool(attack_hits_enemy and int(actual_damage or 0) > 0),
-            )
-
-        # SIDE EFFECTS: Apply new effects from attack
-        raw_effects = attack.get("effects", [])
-        effects = raw_effects if isinstance(raw_effects, list) else []
         confusion_applied = False
         burning_duration_for_dynamic_cooldown: int | None = None
-        for effect in effects:
-            if not isinstance(effect, dict):
-                continue
-            # 70% Fix-Chance für Verwirrung
-            chance = 0.7 if effect.get('type') == 'confusion' else (_maybe_float(effect.get('chance', 1.0)) or 1.0)
-            if random.random() >= chance:
-                continue
-            target = effect.get("target", "enemy")
-            target_id = self.current_turn if target == "self" else defender_id
-            eff_type = effect.get("type")
-            if heal_blocked_by_curse and target == "self" and str(eff_type or "").strip().lower() in _CURSE_BLOCKED_HEAL_EFFECTS:
-                self._append_effect_event(effect_events, "Heilung blockiert: Hex-Fluch verhindert diesen Heileffekt.")
-                continue
-            if target != "self" and not attack_hits_enemy and eff_type not in {"stun"}:
-                continue
-            if target != "self" and _should_block_negative_effect(self.active_effects, target_id, eff_type):
-                if _consume_status_immunity(self.active_effects, target_id):
-                    self._append_effect_event(effect_events, "Status-Immunität verhindert den negativen Effekt.")
-                continue
-            if eff_type == "stun" and _shield_has_stun_immunity(self.active_effects, target_id):
-                self._append_effect_event(effect_events, "Betäubung abgewehrt: Schild schützt vor Stun.")
-                continue
-            if _apply_word_runtime_effect(self, effect_events, eff_type=str(eff_type), target_id=target_id, attack_name=attack_name, effect=effect):
-                continue
-            if eff_type == "stealth":
-                self.grant_stealth(target_id)
-                self._append_effect_event(effect_events, "Schutz aktiv: Der nächste gegnerische Angriff wird geblockt.")
-            elif _is_dot_effect_type(eff_type):
-                dot_multiplier = _consume_burn_multiplier(self.active_effects, self.current_turn) if str(eff_type or "").strip().lower() == "burning" else 1.0
-                duration, burn_damage = _append_dot_effect(
-                    self.active_effects,
-                    target_id=target_id,
-                    attacker_id=self.current_turn,
-                    effect_type=eff_type,
-                    duration=effect.get("duration"),
-                    damage=effect.get("damage"),
-                    damage_multiplier=dot_multiplier,
-                )
-                if attack.get("cooldown_from_burning_plus") is not None:
-                    prev_duration = burning_duration_for_dynamic_cooldown or 0
-                    burning_duration_for_dynamic_cooldown = max(prev_duration, duration)
-                self._append_effect_event(effect_events, f"{_dot_label(eff_type)} aktiv: {burn_damage} Schaden für {duration} Runden.")
-            elif eff_type == "confusion":
-                # Confuse defender for next turn + UI marker
-                self.set_confusion(target_id, self.current_turn)
-                confusion_applied = True
-                self._append_effect_event(effect_events, "Verwirrung wurde angewendet.")
-            elif eff_type == "stun":
-                self.stunned_next_turn[target_id] = True
-                self._append_effect_event(effect_events, "Betäubung: Der Gegner setzt den nächsten Zug aus.")
-            elif eff_type == "damage_boost":
-                amount = _effect_amount(effect, "amount", 0)
-                uses = int(effect.get("uses", 1) or 1)
-                _queue_flat_damage_boost(
-                    self,
-                    effect_events,
-                    target_id=target_id,
-                    applier_id=self.current_turn,
-                    attack_name=str(attack_name),
-                    amount=amount,
-                    uses=uses,
-                    effect=effect,
-                )
-            elif eff_type == "attack_heal":
-                uses = int(effect.get("uses", 1) or 1)
-                _append_active_effect(self.active_effects, target_id, "attack_heal", self.current_turn, amount=effect.get("amount", 0), uses=uses, source=attack_name)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Trefferheilung aktiv: +{_effect_amount_label(effect.get('amount', 0))} HP für {uses} eigene Treffer."))
-            elif eff_type == "damage_multiplier":
-                mult = float(effect.get("multiplier", 1.0) or 1.0)
-                uses = int(effect.get("uses", 1) or 1)
-                self.pending_multiplier[target_id] = max(self.pending_multiplier.get(target_id, 1.0), mult)
-                self.pending_multiplier_uses[target_id] = max(self.pending_multiplier_uses.get(target_id, 0), uses)
-                pct = int(round((mult - 1.0) * 100))
-                if pct > 0:
-                    self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Nächster Angriff macht +{pct}% Schaden."))
-            elif eff_type == "capped_damage_multiplier":
-                _append_active_effect(
-                    self.active_effects,
-                    target_id,
-                    "capped_damage_multiplier",
-                    self.current_turn,
-                    multiplier=max(1.0, float(effect.get("multiplier", 1.0) or 1.0)),
-                    max_bonus=effect.get("max_bonus", 0),
-                    uses=max(1, int(effect.get("uses", 1) or 1)),
-                    source=attack_name,
-                )
-            elif eff_type == "next_standard_damage_override":
-                _append_active_effect(
-                    self.active_effects,
-                    target_id,
-                    "next_standard_damage_override",
-                    self.current_turn,
-                    turns=max(1, int(effect.get("turns", 1) or 1)),
-                    damage=effect.get("damage", 0),
-                    source=attack_name,
-                )
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Nächster Standardangriff wird auf {_effect_amount_label(effect.get('damage', 0))} Schaden gesetzt."))
-            elif eff_type == "force_max":
-                uses = int(effect.get("uses", 1) or 1)
-                self.force_max_next[target_id] = max(self.force_max_next.get(target_id, 0), uses)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Nächster Angriff verursacht Maximalschaden."))
-            elif eff_type == "guaranteed_hit":
-                uses = int(effect.get("uses", 1) or 1)
-                self.guaranteed_hit_next[target_id] = max(self.guaranteed_hit_next.get(target_id, 0), uses)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Nächster Angriff trifft garantiert."))
-            elif eff_type == "standard_lock":
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                _append_active_effect(self.active_effects, target_id, "standard_lock", self.current_turn, turns=turns, source=attack_name)
-                self._append_effect_event(effect_events, "Der nächste gegnerische Standardangriff ist gesperrt.")
-            elif eff_type == "status_immunity":
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                _append_active_effect(self.active_effects, target_id, "status_immunity", self.current_turn, turns=turns, source=attack_name)
-                self._append_effect_event(effect_events, "Status-Immunität aktiviert.")
-            elif eff_type in {"enemy_attack_self_damage", "enemy_special_self_damage", "enemy_next_special_self_damage"}:
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                amount = max(0, _effect_amount(effect, "amount", 0))
-                _append_active_effect(self.active_effects, target_id, str(eff_type), self.current_turn, turns=turns, amount=amount, source=attack_name)
-                self._append_effect_event(effect_events, f"Vorbereiteter Gegeneffekt: {amount} Selbstschaden beim passenden Angriff.")
-            elif eff_type == "disable_enemy_evade_and_block":
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                _append_active_effect(self.active_effects, target_id, "disable_enemy_evade_and_block", self.current_turn, turns=turns, source=attack_name)
-                self._append_effect_event(effect_events, "Gegnerische Abwehr ist kurzzeitig deaktiviert.")
-            elif eff_type == "shield":
-                shield_hp = max(1, _effect_amount(effect, "hp", 1))
-                existing_shield = _shield_entry(self.active_effects, target_id)
-                if existing_shield is not None:
-                    _remove_active_effect(self.active_effects, target_id, existing_shield)
-                shield_fields: dict[str, object] = {"hp": shield_hp, "source": attack_name}
-                if effect.get("break_counter") is not None:
-                    shield_fields["break_counter"] = int(effect.get("break_counter", 0) or 0)
-                if effect.get("stun_immunity") is not None:
-                    shield_fields["stun_immunity"] = bool(effect.get("stun_immunity"))
-                if effect.get("max_hits") is not None:
-                    shield_fields["max_hits"] = int(effect.get("max_hits", 0) or 0)
-                _append_active_effect(self.active_effects, target_id, "shield", self.current_turn, **shield_fields)
-                self._append_effect_event(effect_events, f"Schild aktiv: {shield_hp} absorbierbarer Schaden.")
-            elif eff_type == "increase_random_enemy_cooldown":
-                target_attacks = self.player1_card.get("attacks", []) if target_id == self.player1_id else self.player2_card.get("attacks", [])
-                chosen_idx, new_cd = _apply_random_enemy_cooldown_increase(
-                    target_attacks,
-                    self.attack_cooldowns[target_id],
-                    amount=(_maybe_int(effect.get("amount", 1)) or 1),
-                )
-                if chosen_idx is not None and 0 <= chosen_idx < len(target_attacks):
-                    target_name = str(target_attacks[chosen_idx].get("name") or f"Angriff {chosen_idx+1}")
-                    self._append_effect_event(effect_events, f"Cooldown erhöht: {target_name} ist jetzt {new_cd} Runde(n) gesperrt.")
-            elif eff_type == "increase_last_enemy_special_cooldown":
-                if isinstance(last_enemy_special_entry, dict):
-                    last_index = _maybe_int(last_enemy_special_entry.get("attack_index", -1)) or -1
-                    if last_index >= 0:
-                        bonus = max(1, _maybe_int(effect.get("amount", 1)) or 1)
-                        self.attack_cooldowns[defender_id][last_index] = max(0, int(self.attack_cooldowns[defender_id].get(last_index, 0) or 0)) + bonus
-                        self._append_effect_event(effect_events, f"Cooldown verlängert: {str(last_enemy_special_entry.get('attack_name') or 'letzte Spezialfähigkeit')} +{bonus}.")
-            elif eff_type == "incoming_damage_bonus":
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                amount = max(0, _effect_amount(effect, "amount", 0))
-                _append_active_effect(self.active_effects, target_id, "incoming_damage_bonus", self.current_turn, turns=turns, amount=amount, source=attack_name)
-                self._append_effect_event(effect_events, f"Der Gegner erleidet {turns} Runde(n) lang +{amount} Schaden.")
-            elif eff_type == "interrupt_enemy_standard_or_heal_self":
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                _append_active_effect(
-                    self.active_effects,
-                    target_id,
-                    "interrupt_enemy_standard_or_heal_self",
-                    self.current_turn,
-                    turns=turns,
-                    damage=int(effect.get("damage", 0) or 0),
-                    heal=int(effect.get("heal", 0) or 0),
-                    source=attack_name,
-                )
-                self._append_effect_event(effect_events, "Flammenwand ist vorbereitet.")
-            elif eff_type == "burn_multiplier":
-                _append_active_effect(
-                    self.active_effects,
-                    target_id,
-                    "burn_multiplier",
-                    self.current_turn,
-                    uses=max(1, int(effect.get("uses", 1) or 1)),
-                    multiplier=max(1.0, float(effect.get("multiplier", 1.0) or 1.0)),
-                    turns=1,
-                    source=attack_name,
-                )
-                self._append_effect_event(effect_events, "Der nächste Brand wird verstärkt.")
-            elif eff_type == "reset_own_cooldown":
-                if reset_cooldown_index is not None:
-                    self.attack_cooldowns[self.current_turn].pop(reset_cooldown_index, None)
-                    own_attacks = self.player1_card.get("attacks", []) if self.current_turn == self.player1_id else self.player2_card.get("attacks", [])
-                    if 0 <= reset_cooldown_index < len(own_attacks):
-                        reset_name = str(own_attacks[reset_cooldown_index].get("name") or f"Angriff {reset_cooldown_index+1}")
-                        self._append_effect_event(effect_events, f"Cooldown zurückgesetzt: {reset_name} ist wieder einsatzbereit.")
-            elif eff_type == "heal_curse":
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                _append_active_effect(
-                    self.active_effects,
-                    target_id,
-                    "heal_curse",
-                    self.current_turn,
-                    turns=turns,
-                    damage=int(effect.get("damage", effect.get("amount", 0)) or 0),
-                    source=attack_name,
-                )
-                self._append_effect_event(effect_events, "Hex-Fluch aktiv: Heilversuche verursachen Schaden.")
-            elif eff_type == "next_attack_flat_penalty":
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                _append_active_effect(self.active_effects, target_id, "next_attack_flat_penalty", self.current_turn, turns=turns, amount=_effect_amount(effect, "amount", 0), source=attack_name)
-                self._append_effect_event(effect_events, "Der nächste eigene Angriff wird geschwächt.")
-            elif eff_type == "enemy_force_min_damage":
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                _append_active_effect(self.active_effects, target_id, "enemy_force_min_damage", self.current_turn, turns=turns, source=attack_name)
-                self._append_effect_event(effect_events, "Der nächste gegnerische Angriff verursacht nur Mindestschaden.")
-            elif eff_type == "reactive_evolution":
-                if _find_active_effect(self.active_effects, target_id, "reactive_evolution") is None:
-                    _append_active_effect(
-                        self.active_effects,
-                        target_id,
-                        "reactive_evolution",
-                        self.current_turn,
-                        amount=_effect_amount(effect, "amount", 0),
-                        max_stacks=int(effect.get("max_stacks", 1) or 1),
-                        stacks=0,
-                        source=attack_name,
-                    )
-                self._append_effect_event(effect_events, "Reaktive Evolution analysiert eingehende Treffer.")
-            elif eff_type == "disable_enemy_heal_if_bleeding":
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                _append_active_effect(self.active_effects, target_id, "disable_enemy_heal_if_bleeding", self.current_turn, turns=turns, source=attack_name)
-                self._append_effect_event(effect_events, "Blutende Gegner können vorerst nicht heilen.")
-            elif eff_type == "copy_last_enemy_special":
-                copied_name = str((last_enemy_special_entry or {}).get("attack_name") or "").strip()
-                if copied_name:
-                    self._append_effect_event(effect_events, f"Gedankenkontrolle übernimmt {copied_name}.")
-            elif eff_type == "heal_from_target_dot":
-                dot_type = str(effect.get("dot_type") or "bleeding").strip().lower()
-                heal_amount = _sum_target_dot_damage(self.active_effects, target_id, dot_type)
-                healed_now = self.heal_player(self.current_turn, heal_amount)
-                if healed_now > 0:
-                    self._append_effect_event(effect_events, f"Symbiontenheilung: +{healed_now} HP aus { _dot_label(dot_type) }.")
-            elif eff_type == "damage_reduction":
-                percent = float(effect.get("percent", 0.0) or 0.0)
-                turns = int(effect.get("turns", 1) or 1)
-                self.queue_incoming_modifier(target_id, percent=percent, turns=turns, source=attack_name)
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(attack_name, f"Eingehender Schaden reduziert um {int(round(percent * 100))}% ({turns} Runde(n))."),
-                )
-            elif eff_type == "damage_reduction_sequence":
-                sequence = effect.get("sequence", [])
-                if isinstance(sequence, list):
-                    for pct in sequence:
-                        self.queue_incoming_modifier(target_id, percent=float(pct or 0.0), turns=1, source=attack_name)
-                    if sequence:
-                        seq_text = " -> ".join(f"{int(round(float(p) * 100))}%" for p in sequence)
-                        self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Block-Sequenz vorbereitet: {seq_text}."))
-            elif eff_type == "damage_reduction_flat":
-                amount = _effect_amount(effect, "amount", 0)
-                turns = int(effect.get("turns", 1) or 1)
-                self.queue_incoming_modifier(target_id, flat=amount, turns=turns, source=attack_name)
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(attack_name, f"Eingehender Schaden reduziert um {amount} ({turns} Runde(n))."),
-                )
-            elif eff_type == "enemy_next_attack_reduction_percent":
-                percent = float(effect.get("percent", 0.0) or 0.0)
-                turns = int(effect.get("turns", 1) or 1)
-                self.queue_outgoing_attack_modifier(target_id, percent=percent, turns=turns, source=attack_name)
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(attack_name, f"Nächster gegnerischer Angriff: -{int(round(percent * 100))}% Schaden."),
-                )
-            elif eff_type == "enemy_next_attack_reduction_flat":
-                amount = _effect_amount(effect, "amount", 0)
-                turns = int(effect.get("turns", 1) or 1)
-                self.queue_outgoing_attack_modifier(target_id, flat=amount, turns=turns, source=attack_name)
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(attack_name, f"Nächster gegnerischer Angriff: -{amount} Schaden (mit Überlauf-Rückstoß)."),
-                )
-            elif eff_type == "reflect":
-                reduce_percent = float(effect.get("reduce_percent", 0.0) or 0.0)
-                reflect_ratio = float(effect.get("reflect_ratio", 0.0) or 0.0)
-                reflect_flat = effect.get("flat", 0)
-                self.queue_incoming_modifier(
-                    target_id,
-                    percent=reduce_percent,
-                    reflect=reflect_ratio,
-                    flat=0,
-                    turns=1,
-                    source=attack_name,
-                )
-                if self.incoming_modifiers.get(target_id):
-                    self.incoming_modifiers[target_id][-1]["reflect_flat"] = reflect_flat
-                reduce_pct = int(round(max(0.0, reduce_percent) * 100))
-                reflect_pct = int(round(max(0.0, reflect_ratio) * 100))
-                flat_text = f" und {_effect_amount_label(reflect_flat)} fixer Rückschaden ausgelöst werden" if _range_pair(reflect_flat)[1] > 0 else ""
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(
-                        attack_name,
-                        f"Reflexion aktiv: Nächster eingehender Angriff wird um {reduce_pct}% reduziert, {reflect_pct}% des verhinderten Schadens werden zurückgeworfen{flat_text}.",
-                    ),
-                )
-            elif eff_type == "absorb_store":
-                percent = float(effect.get("percent", 0.0) or 0.0)
-                max_store = effect.get("max_store")
-                self.queue_incoming_modifier(
-                    target_id,
-                    percent=percent,
-                    store_ratio=1.0,
-                    max_store=(int(max_store) if max_store is not None else None),
-                    turns=1,
-                    source=attack_name,
-                )
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Absorption aktiv: Verhinderter Schaden wird gespeichert."))
-            elif eff_type == "cap_damage":
-                cap_setting = effect.get("max_damage", 0)
-                if str(cap_setting).strip().lower() == "attack_min":
-                    self.queue_incoming_modifier(target_id, cap="attack_min", turns=1, source=attack_name)
-                    self._append_effect_event(
-                        effect_events,
-                        _effect_source_text(attack_name, "Schadenslimit aktiv: Nächster Treffer wird auf dessen Mindestschaden begrenzt."),
-                    )
-                else:
-                    max_damage = cap_setting
-                    self.queue_incoming_modifier(target_id, cap=max_damage, turns=1, source=attack_name)
-                    self._append_effect_event(
-                        effect_events,
-                        _effect_source_text(attack_name, f"Schadenslimit aktiv: Maximal {_effect_amount_label(max_damage)} Schaden beim nächsten Treffer."),
-                    )
-            elif eff_type == "evade":
-                counter = effect.get("counter", 0)
-                self.queue_incoming_modifier(target_id, evade=True, counter=counter, turns=1, source=attack_name)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Ausweichen aktiv: Der nächste gegnerische Angriff verfehlt."))
-            elif eff_type == "special_lock":
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                # +1 bei Selbst-Sperre gleicht den End-of-Turn-Decrement im selben Zug aus.
-                lock_turns = turns + 1 if target == "self" else turns
-                self.special_lock_next_turn[target_id] = max(self.special_lock_next_turn.get(target_id, 0), lock_turns)
-                self._append_effect_event(effect_events, f"{self._card_name_for(target_id)}: Spezialfähigkeiten für {turns} Runde(n) gesperrt.")
-            elif eff_type == "blind":
-                miss_chance = float(effect.get("miss_chance", 0.5) or 0.5)
-                self.blind_next_attack[target_id] = max(self.blind_next_attack.get(target_id, 0.0), miss_chance)
-                self._append_effect_event(effect_events, f"Blendung aktiv: {int(round(miss_chance * 100))}% Verfehlchance beim nächsten Angriff.")
-            elif eff_type == "regen":
-                turns = int(effect.get("turns", 1) or 1)
-                heal = effect.get("heal", 0)
-                self.active_effects[target_id].append({"type": "regen", "duration": turns, "heal": heal, "applier": self.current_turn})
-                self._append_effect_event(effect_events, f"Regeneration aktiviert: Heilt sich in den nächsten {turns} Runden jeweils um {heal} HP.")
-            elif eff_type == "heal":
-                heal_data_effect = effect.get("amount", 0)
-                heal_amount = _random_int_from_range(heal_data_effect)
-                healed_effect = self.heal_player(target_id, heal_amount)
-                if healed_effect > 0:
-                    self._append_effect_event(effect_events, f"Heileffekt: +{healed_effect} HP.")
-            elif eff_type == "mix_heal_or_max":
-                _apply_mix_heal_or_max_effect(self, target_id, effect, effect_events)
-            elif eff_type == "delayed_defense_after_next_attack":
-                defense_mode = str(effect.get("defense", "")).strip().lower()
-                counter = effect.get("counter", 0)
-                self.queue_delayed_defense(target_id, defense_mode, counter=counter, source=attack_name)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Schutz vorbereitet: Wird nach dem nächsten eigenen Angriff aktiv."))
-            elif eff_type == "airborne_two_phase":
-                self.start_airborne_two_phase(
-                    target_id,
-                    effect.get("landing_damage", [20, 40]),
-                    effect_events,
-                    landing_attack=(effect.get("landing_attack") if isinstance(effect.get("landing_attack"), dict) else None),
-                    source_attack_index=attack_index if not is_forced_landing else None,
-                    cooldown_turns=_maybe_int(attack.get("cooldown_turns", 0)) or 0,
-                )
-
-            # Kein separater Log-Eintrag mehr – Effekt wird in der Angriffszeile signalisiert
-
-        if attack_hits_enemy and int(actual_damage or 0) > 0:
-            for effect in effects:
-                if str(effect.get("type") or "").strip().lower() == "finisher_below_hp":
-                    threshold = max(0, int(effect.get("threshold", 0) or 0))
-                    if self._hp_for(defender_id) <= threshold:
-                        if defender_id == self.player1_id:
-                            self.player1_hp = 0
-                        else:
-                            self.player2_hp = 0
-                        self._append_effect_event(effect_events, f"Finisher: Gegner unter {threshold} HP und sofort besiegt.")
-                        break
-
+        if not is_reload_action:
+            self.activate_delayed_defense_after_attack(
+                actor_id,
+                effect_events,
+                attack_landed=bool(outcome.hits and outcome.damage > 0),
+            )
+            confusion_applied, burning_duration_for_dynamic_cooldown = self._apply_attack_effects(
+                effect_events,
+                actor_id=actor_id,
+                defender_id=defender_id,
+                attack=attack,
+                attack_index=attack_index,
+                attack_name=str(attack_name),
+                outcome=outcome,
+                is_forced_landing=is_forced_landing,
+            )
         _record_last_special_attack(
             self.last_special_attack,
-            actor_id=self.current_turn,
+            actor_id=actor_id,
             attack_index=attack_index,
             attacks=attacks,
             attack=attack,
-            card_name=str(current_card.get("name") or attacker_card),
+            card_name=str(attacker_card),
             attack_name=str(attack_name),
             is_reload_action=is_reload_action,
             is_forced_landing=is_forced_landing,
         )
-
-        if self.special_lock_next_turn.get(self.current_turn, 0) > 0:
-            self.special_lock_next_turn[self.current_turn] = max(0, self.special_lock_next_turn.get(self.current_turn, 0) - 1)
-
-        if (not is_forced_landing):
-            if not is_reload_action and attack.get("requires_reload"):
-                self.set_reload_needed(self.current_turn, attack_index, True)
-
-            # COOLDOWN-SYSTEM: Kartenspezifisch oder für starke Attacken
-            dynamic_cooldown_turns = _resolve_dynamic_cooldown_from_burning(
-                attack,
-                burning_duration_for_dynamic_cooldown,
-            )
-            custom_cooldown_turns = _resolve_final_damage_cooldown_turns(attack, actual_damage)
-            starts_after_landing = _starts_cooldown_after_landing(attack)
-            if dynamic_cooldown_turns > 0:
-                previous_turn = self.current_turn
-                current_cd = self.attack_cooldowns[previous_turn].get(attack_index, 0)
-                self.attack_cooldowns[previous_turn][attack_index] = max(current_cd, dynamic_cooldown_turns)
-                bonus_for_dynamic_cd = max(0, _maybe_int(attack.get("cooldown_from_burning_plus", 0)) or 0)
-                self._append_effect_event(
-                    effect_events,
-                    f"Gammastrahl-Abklingzeit: {dynamic_cooldown_turns} (Effektdauer {burning_duration_for_dynamic_cooldown} + {bonus_for_dynamic_cd}).",
-                )
-            elif (not starts_after_landing) and custom_cooldown_turns > 0:
-                previous_turn = self.current_turn
-                current_cd = self.attack_cooldowns[previous_turn].get(attack_index, 0)
-                self.attack_cooldowns[previous_turn][attack_index] = max(current_cd, custom_cooldown_turns)
-            elif self.is_strong_attack(base_damage, damage_buff):
-                # Starke Attacke - 2 Züge Cooldown
-                previous_turn = self.current_turn
-                self.start_attack_cooldown(previous_turn, attack_index)
-        else:
-            forced_landing = cast(dict[str, object], forced_landing_attack)
-            landing_cd_index = _maybe_int(forced_landing.get("cooldown_attack_index"))
-            landing_cd_turns = _maybe_int(forced_landing.get("cooldown_turns", 0)) or 0
-            if landing_cd_index is not None and landing_cd_index >= 0 and landing_cd_turns > 0:
-                previous_turn = self.current_turn
-                current_cd = self.attack_cooldowns[previous_turn].get(landing_cd_index, 0)
-                self.attack_cooldowns[previous_turn][landing_cd_index] = max(current_cd, landing_cd_turns)
-
+        self._finish_action(
+            effect_events,
+            actor_id=actor_id,
+            attack=attack,
+            attack_index=attack_index,
+            outcome=outcome,
+            is_reload_action=is_reload_action,
+            is_forced_landing=is_forced_landing,
+            burning_duration=burning_duration_for_dynamic_cooldown,
+        )
         _prepend_action_context_events(
             effect_events,
             action_type=action_type,
-            actual_damage=int(actual_damage or 0),
-            miss_reason=miss_reason,
+            actual_damage=outcome.damage,
+            miss_reason=outcome.miss_reason,
             heal_amount=_extract_heal_amount_from_events(effect_events),
             is_reload_action=is_reload_action,
         )
 
-        # Log now including confusion/self-hit if it applied
-        attacker_remaining_hp = self._hp_for(self.current_turn)
-        defender_remaining_hp = self.player2_hp if self.current_turn == self.player1_id else self.player1_hp
+        # Gegen den Bot folgt sein Zug sofort und zeigt beide Einträge zusammen. Zwei
+        # Bearbeitungen kurz hintereinander bremst Discord, das kostete fast eine Sekunde.
+        bot_moves_next = defender_id == 0 and self.player1_hp > 0 and self.player2_hp > 0
         await self._record_battle_log(
             attacker_card,
             defender_card,
             attack_name,
-            actual_damage,
-            is_critical,
-            attacker_user,
-            defender_user,
+            outcome.damage,
+            outcome.is_critical,
+            _get_member_if_available(guild, actor_id),
+            _get_member_if_available(guild, defender_id),
             self.round_counter,
-            defender_remaining_hp,
-            attacker_remaining_hp=attacker_remaining_hp,
+            self._hp_for(defender_id),
+            attacker_remaining_hp=self._hp_for(actor_id),
             pre_effect_damage=pre_burn_total,
             confusion_applied=confusion_applied,
-            self_hit_damage=(self_damage if not attack_hits_enemy and 'self_damage' in locals() else 0),
-            attacker_status_icons=self._status_icons(self.current_turn),
+            self_hit_damage=outcome.confusion_self_damage,
+            attacker_status_icons=self._status_icons(actor_id),
             defender_status_icons=self._status_icons(defender_id),
             effect_events=effect_events,
+            edit_message=not bot_moves_next,
         )
         if self.airborne_pending_landing.get(defender_id):
             self._consume_airborne_evade_marker(defender_id)
@@ -6765,219 +7238,77 @@ class BattleView(BaseBattleView):
 
         # Nach dem Log-Eintrag auf Kampfende prüfen, damit der finale Treffer immer im Log landet.
         if self.player1_hp <= 0 or self.player2_hp <= 0:
-            if self.player2_hp <= 0:
-                winner_id = self.player1_id
-                winner_user = _get_member_if_available(guild, self.player1_id)
-                winner_card = self.player1_card["name"]
-                loser_id = self.player2_id
-                loser_user = _get_member_if_available(guild, self.player2_id)
-                loser_card = self.player2_card["name"]
-            else:
-                winner_id = self.player2_id
-                winner_user = _get_member_if_available(guild, self.player2_id)
-                winner_card = self.player2_card["name"]
-                loser_id = self.player1_id
-                loser_user = _get_member_if_available(guild, self.player1_id)
-                loser_card = self.player1_card["name"]
-
-            # Erst mit dem Ausgang werden die mitgeschriebenen Zuege zum Lernen
-            # brauchbar - es geht ja darum, welche Entscheidungen zum Sieg
-            # gefuehrt haben.
-            await move_log.setze_ausgang(self.session_id, winner_id)
-
-            if winner_user:
-                winner_mention = winner_user.mention
-            else:
-                winner_mention = "Bot" if winner_id == 0 else f"<@{winner_id}>"
-            if loser_user:
-                loser_mention = loser_user.mention
-            else:
-                loser_mention = "Bot" if loser_id == 0 else f"<@{loser_id}>"
-            winner_embed = self._winner_embed(winner_mention, winner_card, loser_mention, loser_card)
-            await _log_event_safe(
-                "fight_result",
-                guild_id=self._durable_guild_id,
-                channel_id=self._durable_channel_id,
-                thread_id=self._durable_channel_id,
-                session_id=self.session_id,
-                session_kind=self.session_kind,
-                actor_user_id=winner_id,
-                target_user_id=loser_id,
-                hero_name=winner_card,
-                payload={
-                    "winner_id": int(winner_id or 0),
-                    "winner_hero": winner_card,
-                    "loser_id": int(loser_id or 0),
-                    "loser_hero": loser_card,
-                    "rounds": int(self.round_counter),
-                },
+            await self._finish_fight(
+                channel=interaction.channel,
+                guild=guild,
+                message=message,
+                interaction=interaction,
+                attacker_id=actor_id,
             )
-            final_battle_message = message
-            if self.ui_needs_resend:
-                final_battle_message = await self._repost_battle_ui_if_needed(
-                    interaction.channel,
-                    interaction=interaction,
-                    current_message=message,
-                    battle_embed=self._thread_finished_embed(),
-                    view=None,
-                    status="completed",
-                )
-            elif message is not None:
-                try:
-                    await message.edit(embed=self._thread_finished_embed(), view=None)
-                except Exception:
-                    logging.exception("Failed to update fight thread end-state")
-            await self._post_winner_public(guild, interaction.channel, winner_embed)
-            try:
-                await self._send_feedback_prompt(interaction.channel, guild)
-            except Exception:
-                logging.exception("Unexpected error")
-            try:
-                await self.persist_session(
-                    interaction.channel,
-                    status="completed",
-                    battle_message=final_battle_message,
-                )
-            except Exception:
-                logging.exception("Failed to persist completed fight session")
-            if should_carry_cooldowns("normal"):
-                _save_cooldown_carryover(
-                    "normal",
-                    self.player1_id,
-                    str(self.player1_card.get("name") or ""),
-                    [atk for atk in self.player1_card.get("attacks", []) if isinstance(atk, dict)],
-                    self.attack_cooldowns.get(self.player1_id, {}),
-                )
-                _save_cooldown_carryover(
-                    "normal",
-                    self.player2_id,
-                    str(self.player2_card.get("name") or ""),
-                    [atk for atk in self.player2_card.get("attacks", []) if isinstance(atk, dict)],
-                    self.attack_cooldowns.get(self.player2_id, {}),
-                )
-            # Req. 13: Kampf beendet -> AFK-Timer entfernen.
-            if isinstance(interaction.channel, discord.Thread):
-                try:
-                    await afk_tracker.delete_state(f"battle:{interaction.channel.id}")
-                except Exception:
-                    logging.exception("Failed to delete battle AFK state (win)")
-            self.stop()
             return
 
         # Nächster Spieler
-        previous_turn = self.current_turn
-        _consume_turn_end_decay_effects(self.active_effects, previous_turn)
-        self.current_turn = self.player2_id if self.current_turn == self.player1_id else self.player1_id
+        _consume_turn_end_decay_effects(self.active_effects, actor_id)
+        self.current_turn = defender_id
 
         # Req. 13: AFK-Timer auf die neue Runde schalten (nur echtes PvP im Thread).
-        # ``previous_turn`` hat gerade gehandelt -> aktiv wird der Gegner (= self.current_turn).
+        # ``actor_id`` hat gerade gehandelt -> aktiv wird der Gegner (= self.current_turn).
         if self.player2_id != 0 and isinstance(interaction.channel, discord.Thread):
             try:
                 await afk_tracker.touch_battle_turn(
-                    f"battle:{interaction.channel.id}", actor_id=previous_turn
+                    f"battle:{interaction.channel.id}", actor_id=actor_id
                 )
             except Exception:
                 logging.exception("Failed to advance battle AFK turn")
 
         # COOLDOWN-SYSTEM: Reduziere Cooldowns am START des neuen Zugs
         self.reduce_cooldowns(self.current_turn)
-
-        # Attacken-Buttons für den neuen Spieler aktualisieren
         await self.update_attack_buttons()
-
-        # Neues Kampf-Embed erstellen
-        user1 = _get_member_if_available(guild, self.player1_id)
-        user2 = _get_member_if_available(guild, self.player2_id)
-        battle_embed = create_battle_embed(
-            self.player1_card,
-            self.player2_card,
-            self.player1_hp,
-            self.player2_hp,
-            self.current_turn,
-            user1,
-            user2,
-            self.active_effects,
-            current_attack_infos=self._current_attack_infos(),
-            recent_log_lines=self._recent_log_lines,
-            highlight_tone=self._last_highlight_tone,
-            enemy_cooldown_lines=self._enemy_cooldown_lines(),
-        )
-
-        # Aktualisiere Kampf-UI (Kampf-Log wurde bereits oben behandelt)
-        if self.ui_needs_resend:
-            message = await self._repost_battle_ui_if_needed(
-                interaction.channel,
-                interaction=interaction,
-                current_message=message,
-                battle_embed=battle_embed,
-                view=self,
-                status="active",
-            )
-        elif message is not None:
-            try:
-                await message.edit(embed=battle_embed, view=self)
-                await self.persist_session(interaction.channel, status="active", battle_message=message)
-            except Exception:
-                replacement = await _safe_send_channel(interaction, interaction.channel, embed=battle_embed, view=self)
-                if replacement is not None:
-                    await self.persist_session(interaction.channel, status="active", battle_message=replacement)
-        else:
-            replacement = await _safe_send_channel(interaction, interaction.channel, embed=battle_embed, view=self)
-            if replacement is not None:
-                await self.persist_session(interaction.channel, status="active", battle_message=replacement)
+        message = await self._show_battle_state(interaction, message, self._current_battle_embed(guild))
 
         # BOT-ANGRIFF: Wenn der Bot an der Reihe ist, führe automatischen Angriff aus
-        if self.current_turn == 0:  # Bot ist an der Reihe
-            if message is not None:
-                await self.execute_bot_attack(message)
+        if self.current_turn == 0 and message is not None:
+            await self.execute_bot_attack(message)
 
     async def execute_bot_attack(self, message):
-        """Führt einen automatischen Bot-Angriff aus"""
-        # Bereits liegende DoT-Effekte des Bots ticken vor dessen Angriff.
-        effect_events: list[str] = []
+        """Führt den Zug des Bots im 1v1 aus."""
+        actor_id = 0
         defender_id = self.player1_id
+        effect_events: list[str] = []
+        # Bereits liegende DoT-Effekte des Bots ticken vor dessen Angriff.
         pre_burn_total, dot_tick_events = _apply_dot_ticks_for_applier(
             self.active_effects,
             target_id=defender_id,
-            applier_id=0,
+            applier_id=actor_id,
             damage_callback=(lambda amount: self._apply_non_heal_damage(defender_id, amount)),
         )
+
+        if self.stunned_next_turn.get(actor_id, False):
+            self.stunned_next_turn[actor_id] = False
+            if self.player1_hp <= 0:
+                await self._finish_fight(
+                    channel=message.channel, guild=message.guild, message=message, interaction=None, attacker_id=actor_id
+                )
+                return
+            if self.airborne_pending_landing.get(defender_id):
+                self._consume_airborne_evade_marker(defender_id)
+            if not self.ui_needs_resend:
+                self._update_battle_log_message(self._full_battle_log_embed)
+            notice = " ".join(["🛑 Bot war betäubt und hat seinen Zug ausgesetzt.", *dot_tick_events])
+            await self._hand_turn_to_player(message, notice=notice)
+            return
+
+        self._regen_tick_with_event(actor_id, effect_events)
         for event_text in dot_tick_events:
             self._append_effect_event(effect_events, event_text)
-
-        if self.stunned_next_turn.get(0, False):
-            self.stunned_next_turn[0] = False
-            if self.airborne_pending_landing.get(self.player1_id):
-                self._consume_airborne_evade_marker(self.player1_id)
-            self.current_turn = self.player1_id
-            self.reduce_cooldowns(self.player1_id)
-            await self.update_attack_buttons()
-            player_user = _get_member_if_available(message.guild, self.player1_id)
-            bot_user = SimpleBotUser()
-            battle_embed = create_battle_embed(
-                self.player1_card,
-                self.player2_card,
-                self.player1_hp,
-                self.player2_hp,
-                self.current_turn,
-                player_user,
-                bot_user,
-                self.active_effects,
-                current_attack_infos=self._current_attack_infos(),
-                recent_log_lines=self._recent_log_lines,
-                highlight_tone=self._last_highlight_tone,
-                enemy_cooldown_lines=self._enemy_cooldown_lines(),
-            )
-            battle_embed.description = (battle_embed.description or "") + "\n\n🛑 Bot war betäubt und hat seinen Zug ausgesetzt."
-            await message.edit(embed=battle_embed, view=self)
-            return
 
         # Hole Bot-Karte und verfügbare Attacken
         bot_card = self.player2_card
         attacks = bot_card.get("attacks", [{"name": "Punch", "damage": [15, 25]}])
         standard_idx = _standard_attack_index(attacks)
-        forced_landing_attack = self.resolve_forced_landing_if_due(0, effect_events)
+        forced_landing_attack = self.resolve_forced_landing_if_due(actor_id, effect_events)
         is_forced_landing = forced_landing_attack is not None
+        is_reload_action = False
         if is_forced_landing:
             attack_index = -1
             attack = forced_landing_attack
@@ -6988,96 +7319,11 @@ class BattleView(BaseBattleView):
             # Auch die Zuege des Bots werden mitgeschrieben, markiert mit
             # ist_bot. Sie sind der Massstab, gegen den sich spaeter Gelerntes
             # messen lassen muss - beim Lernen selbst kann man sie ausblenden.
-            move_log.merke_lage(self, 0, attack_index)
-        base_damage = attack["damage"]
-        damage_buff = 0
-        attacker_hp = self._hp_for(0)
-        attacker_max_hp = self._max_hp_for(0)
-        defender_hp = self._hp_for(self.player1_id)
-        defender_max_hp = self._max_hp_for(self.player1_id)
-        conditional_self_pct = attack.get("bonus_if_self_hp_below_pct")
-        conditional_self_bonus = int(attack.get("bonus_damage_if_condition", 0) or 0)
-        if conditional_self_pct is not None and attacker_hp <= int(attacker_max_hp * float(conditional_self_pct)):
-            damage_buff += conditional_self_bonus
-        conditional_enemy_triggered = False
-        conditional_enemy_pct = attack.get("conditional_enemy_hp_below_pct")
-        if conditional_enemy_pct is not None and defender_hp <= int(defender_max_hp * float(conditional_enemy_pct)):
-            conditional_enemy_triggered = True
-            damage_if_condition = attack.get("damage_if_condition")
-            base_damage = _coerce_damage_input(damage_if_condition, default=0)
-        if attack.get("add_absorbed_damage"):
-            absorbed_bonus = int(self.absorbed_damage.get(0, 0) or 0)
-            damage_buff += absorbed_bonus
-            self.absorbed_damage[0] = 0
-            base_min, base_max = _range_pair(base_damage)
-            base_text = str(base_min) if base_min == base_max else f"{base_min}-{base_max}"
-            self._append_effect_event(
-                effect_events,
-                f"Kinetische Entladung: Grundschaden {base_text}, durch Absorption +{absorbed_bonus}.",
-            )
-        effective_attack = dict(attack)
-        effective_attack["damage"] = base_damage
-        is_damaging_attack = _attack_has_direct_damage(effective_attack)
-        attack_multiplier = 1.0
-        applied_flat_bonus_now = 0
-        force_max_damage = False
-        if is_damaging_attack:
-            if self.pending_flat_bonus_uses.get(0, 0) > 0:
-                flat_bonus_now = int(self.pending_flat_bonus.get(0, 0))
-                damage_buff += flat_bonus_now
-                applied_flat_bonus_now = max(0, flat_bonus_now)
-                self.pending_flat_bonus_uses[0] -= 1
-                if self.pending_flat_bonus_uses[0] <= 0:
-                    self.pending_flat_bonus[0] = 0
-                if flat_bonus_now > 0:
-                    self._append_effect_event(effect_events, f"Verstärkung aktiv: +{flat_bonus_now} Schaden auf diesen Angriff.")
-            restricted_bonus_now, restricted_bonus_effect = _consume_restricted_flat_damage_bonus(
-                self.active_effects,
-                0,
-                attack,
-                attack_index=attack_index,
-                standard_index=standard_idx,
-            )
-            if restricted_bonus_now > 0:
-                damage_buff += restricted_bonus_now
-                applied_flat_bonus_now += max(0, restricted_bonus_now)
-                source = str((restricted_bonus_effect or {}).get("source") or "Verstärkung")
-                self._append_effect_event(effect_events, f"{source}: +{restricted_bonus_now} Schaden auf diesen Angriff.")
-            if self.pending_multiplier_uses.get(0, 0) > 0:
-                attack_multiplier = float(self.pending_multiplier.get(0, 1.0) or 1.0)
-                self.pending_multiplier_uses[0] -= 1
-                if self.pending_multiplier_uses[0] <= 0:
-                    self.pending_multiplier[0] = 1.0
-                multiplier_pct = int(round((attack_multiplier - 1.0) * 100))
-                if multiplier_pct > 0:
-                    self._append_effect_event(effect_events, f"Verstärkung aktiv: +{multiplier_pct}% Schaden auf diesen Angriff.")
-            if self.force_max_next.get(0, 0) > 0:
-                force_max_damage = True
-                self.force_max_next[0] -= 1
-        is_reload_action = bool((not is_forced_landing) and attack.get("requires_reload") and self.is_reload_needed(0, attack_index))
+            move_log.merke_lage(self, actor_id, attack_index)
+            is_reload_action = bool(attack.get("requires_reload") and self.is_reload_needed(actor_id, attack_index))
         attack_name = str(attack.get("reload_name") or "Nachladen") if is_reload_action else attack["name"]
-        guaranteed_hit = bool(attack.get("guaranteed_hit_if_condition") and conditional_enemy_triggered)
-        force_min_damage = _force_min_damage_active(self.active_effects, self.current_turn)
-        # Hex-Fluch: Heilung blockieren, Angriff/Schaden/Cooldown laufen normal.
-        heal_blocked_by_curse = False
-        heal_curse_effect = _find_active_effect(self.active_effects, self.current_turn, "heal_curse")
-        if (not is_reload_action) and heal_curse_effect is not None and _attack_has_heal_component(attack):
-            heal_blocked_by_curse = True
-            curse_damage = max(0, _effect_int(heal_curse_effect, "damage", 0))
-            curse_source = str(heal_curse_effect.get("source") or "Hex-Fluch")
-            turns_left = max(0, _effect_int(heal_curse_effect, "turns", 1) - 1)
-            heal_curse_effect["turns"] = turns_left
-            if turns_left <= 0:
-                _remove_active_effect(self.active_effects, self.current_turn, heal_curse_effect)
-            if curse_damage > 0:
-                self._apply_non_heal_damage_with_event(
-                    effect_events,
-                    self.current_turn,
-                    curse_damage,
-                    source=curse_source,
-                    self_damage=True,
-                )
-            self._append_effect_event(effect_events, "Heilung wurde durch den Hex-Fluch blockiert.")
+        if not is_forced_landing and not is_reload_action:
+            attack = self._with_copied_special(effect_events, defender_id=defender_id, attack=attack)
         action_type = _attack_kind_label(
             attack,
             attacks=attacks,
@@ -7085,567 +7331,63 @@ class BattleView(BaseBattleView):
             is_reload_action=is_reload_action,
             is_forced_landing=is_forced_landing,
         )
-        miss_reason: str | None = None
-
-        # Flammenwand auf dem Bot: Standardangriff -> abgebrochen (+15), Fähigkeit -> Caster heilt 12.
-        attack_interrupted = (not is_reload_action) and _consume_interrupt_effect(self, 0, attack, effect_events)
-        # Confusion: 77% Selbstschaden, 23% normaler Treffer
-        bot_hits_enemy = True
-        self_damage = 0
-        if is_reload_action:
-            actual_damage, is_critical = 0, False
-            bot_hits_enemy = False
-            self.set_reload_needed(0, attack_index, False)
-        elif attack_interrupted:
-            actual_damage, is_critical = 0, False
-            bot_hits_enemy = False
-        else:
-            min_damage = 0
-            max_damage = 0
-            defender_has_stealth = self.has_stealth(self.player1_id)
-            guaranteed_hit = guaranteed_hit or self.consume_guaranteed_hit(0)
-            if guaranteed_hit:
-                self.blind_next_attack[0] = 0.0
-                self.consume_confusion_if_any(0)
-                self._append_effect_event(effect_events, "Dieser Angriff trifft garantiert.")
-            blind_chance = float(self.blind_next_attack.get(0, 0.0) or 0.0)
-            blind_miss = False
-            if blind_chance > 0:
-                self.blind_next_attack[0] = 0.0
-                blind_miss = random.random() < blind_chance
-            current_attack_profile = dict(attack)
-            current_attack_profile["damage"] = base_damage
-            _min_threshold_damage, max_damage_threshold = _attack_total_damage_range(
-                current_attack_profile,
-                max_only_bonus=0,
-                flat_bonus=damage_buff,
-            )
-            if blind_miss:
-                miss_reason = f"durch Blendung ({int(round(blind_chance * 100))}% Verfehlchance)"
-                actual_damage, is_critical = 0, False
-                bot_hits_enemy = False
-                if self.confused_next_turn.get(0, False):
-                    try:
-                        self.active_effects[0] = [e for e in self.active_effects.get(0, []) if e.get('type') != 'confusion']
-                    except Exception:
-                        logging.exception("Unexpected error")
-                    self.confused_next_turn[0] = False
-            elif self.confused_next_turn.get(0, False):
-                if random.random() < 0.77:
-                    self_damage = random.randint(15, 20) if max_damage_threshold <= 100 else random.randint(40, 60)
-                    self._apply_non_heal_damage_with_event(
-                        effect_events,
-                        0,
-                        self_damage,
-                        source="Verwirrung",
-                        self_damage=True,
-                    )
-                    miss_reason = "durch Verwirrung, stattdessen Selbsttreffer"
-                    actual_damage, is_critical = 0, False
-                    bot_hits_enemy = False
-                else:
-                    actual_damage, is_critical, min_damage, max_damage = self.roll_attack_damage(
-                        attack,
-                        base_damage,
-                        damage_buff,
-                        attack_multiplier,
-                        force_max_damage,
-                        guaranteed_hit,
-                    )
-                    self._append_multi_hit_roll_event(effect_events)
-                    if (
-                        defender_has_stealth
-                        and actual_damage > 0
-                        and not guaranteed_hit
-                        and not bool(attack.get("ignore_defense") or attack.get("ignore_shield") or attack.get("unblockable"))
-                    ):
-                        actual_damage = 0
-                        is_critical = False
-                        bot_hits_enemy = False
-                        miss_reason = "durch Tarnung"
-                        self.consume_stealth(self.player1_id)
-                # Confusion verbrauchen + UI Icon entfernen
-                try:
-                    self.active_effects[0] = [e for e in self.active_effects.get(0, []) if e.get('type') != 'confusion']
-                except Exception:
-                    logging.exception("Unexpected error")
-                self.confused_next_turn[0] = False
-            else:
-                # Berechne Schaden normal
-                actual_damage, is_critical, min_damage, max_damage = self.roll_attack_damage(
-                    attack,
-                    base_damage,
-                    damage_buff,
-                    attack_multiplier,
-                    force_max_damage,
-                    guaranteed_hit,
-                )
-                self._append_multi_hit_roll_event(effect_events)
-                if (
-                    defender_has_stealth
-                    and actual_damage > 0
-                    and not guaranteed_hit
-                    and not bool(attack.get("ignore_defense") or attack.get("ignore_shield") or attack.get("unblockable"))
-                ):
-                    actual_damage = 0
-                    is_critical = False
-                    bot_hits_enemy = False
-                    miss_reason = "durch Tarnung"
-                    self.consume_stealth(self.player1_id)
-
-            if bot_hits_enemy and actual_damage > 0:
-                before_any_override = int(actual_damage)
-                actual_damage, any_override_effect = _consume_next_attack_damage_override(
-                    self.active_effects,
-                    0,
-                    actual_damage,
-                )
-                if any_override_effect is not None and actual_damage != before_any_override:
-                    source = str(any_override_effect.get("source") or "Effekt")
-                    self._append_effect_event(effect_events, f"{source}: Angriffsschaden {before_any_override} -> {actual_damage}.")
-                before_override = int(actual_damage)
-                actual_damage, override_effect = _consume_next_standard_damage_override(
-                    self.active_effects,
-                    0,
-                    attack_index=attack_index,
-                    standard_index=standard_idx,
-                    current_damage=actual_damage,
-                )
-                if override_effect is not None and actual_damage != before_override:
-                    source = str(override_effect.get("source") or "Effekt")
-                    self._append_effect_event(effect_events, f"{source}: Standardangriff {before_override} -> {actual_damage} Schaden.")
-                before_capped = int(actual_damage)
-                actual_damage, capped_bonus, capped_effect = _consume_capped_damage_multiplier(self.active_effects, 0, actual_damage)
-                if capped_effect is not None and capped_bonus > 0:
-                    source = str(capped_effect.get("source") or "Geheimakte")
-                    self._append_effect_event(effect_events, f"{source}: Schaden {before_capped} -> {actual_damage} (+{capped_bonus}, max. +{_effect_amount_label(capped_effect.get('max_bonus', 0))}).")
-                boost_text = _boosted_damage_effect_text(actual_damage, attack_multiplier, applied_flat_bonus_now)
-                if boost_text:
-                    self._append_effect_event(effect_events, boost_text)
-                defender_hp_before = self._hp_for(self.player1_id)
-                reduced_damage, overflow_self_damage, outgoing_modifier = self.apply_outgoing_attack_modifiers(
-                    0,
-                    actual_damage,
-                )
-                if reduced_damage != actual_damage:
-                    modifier_source = str((outgoing_modifier or {}).get("source") or "").strip()
-                    self._append_effect_event(
-                        effect_events,
-                        _outgoing_reduction_effect_text(
-                            int(actual_damage),
-                            int(reduced_damage),
-                            source=modifier_source or None,
-                        ),
-                    )
-                    actual_damage = reduced_damage
-                if overflow_self_damage > 0:
-                    modifier_source = str((outgoing_modifier or {}).get("source") or "").strip()
-                    self._apply_non_heal_damage_with_event(
-                        effect_events,
-                        0,
-                        overflow_self_damage,
-                        source=_overflow_recoil_source(modifier_source or None),
-                        self_damage=True,
-                    )
-                if actual_damage <= 0:
-                    is_critical = False
-
-                bypass_all_defense = bool(attack.get("ignore_defense") or attack.get("ignore_shield") or attack.get("unblockable"))
-                incoming_raw_damage = int(actual_damage)
-                absorbed_before = int(self.absorbed_damage.get(self.player1_id, 0) or 0)
-                final_damage, reflected_damage, dodged, counter_damage, incoming_modifier = self._resolve_incoming_modifiers_with_details(
-                    self.player1_id,
-                    actual_damage,
-                    ignore_evade=(guaranteed_hit and not self.has_airborne(self.player1_id)),
-                    ignore_all_defense=bypass_all_defense,
-                    incoming_min_damage=min_damage,
-                )
-                absorbed_after = int(self.absorbed_damage.get(self.player1_id, 0) or 0)
-                self._append_incoming_resolution_events(
-                    effect_events,
-                    defender_name=self.player1_card["name"],
-                    raw_damage=incoming_raw_damage,
-                    final_damage=int(final_damage),
-                    reflected_damage=int(reflected_damage),
-                    dodged=bool(dodged),
-                    counter_damage=int(counter_damage),
-                    modifier_details=incoming_modifier,
-                    absorbed_before=absorbed_before,
-                    absorbed_after=absorbed_after,
-                )
-                if dodged:
-                    readable_source = _readable_effect_source((incoming_modifier or {}).get("source"))
-                    miss_reason = f"durch {readable_source}" if readable_source else "durch Ausweichen"
-                    actual_damage = 0
-                    bot_hits_enemy = False
-                    is_critical = False
-                else:
-                    actual_damage = max(0, int(final_damage))
-                    actual_damage, reactive_reduction = _apply_reactive_evolution_reduction(
-                        self.active_effects,
-                        self.player1_id,
-                        actual_damage,
-                    )
-                    if reactive_reduction > 0:
-                        self._append_effect_event(effect_events, f"Reaktive Evolution reduziert den Treffer um {reactive_reduction}.")
-                    shield_break_counter = 0
-                    if actual_damage > 0 and not bypass_all_defense:
-                        actual_damage, shield_break_counter = _consume_shield_damage_logged(
-                            self,
-                            self.player1_id,
-                            actual_damage,
-                            effect_events,
-                        )
-                        if shield_break_counter > 0:
-                            self._append_effect_event(effect_events, f"Schild zerbricht und verursacht {shield_break_counter} Rückschaden.")
-                    if actual_damage > 0:
-                        self._apply_non_heal_damage(self.player1_id, actual_damage)
-                    else:
-                        is_critical = False
-                    if shield_break_counter > 0:
-                        self._apply_non_heal_damage_with_event(
-                            effect_events,
-                            0,
-                            shield_break_counter,
-                            source="Schildbruch",
-                            self_damage=False,
-                        )
-                if reflected_damage > 0:
-                    self._apply_non_heal_damage_with_event(
-                        effect_events,
-                        0,
-                        reflected_damage,
-                        source="Reflexions-Rückschaden",
-                        self_damage=False,
-                    )
-                if counter_damage > 0:
-                    self._apply_non_heal_damage_with_event(
-                        effect_events,
-                        0,
-                        counter_damage,
-                        source="Konter-Rückschaden",
-                        self_damage=False,
-                    )
-                self._guard_non_heal_damage_result(self.player1_id, defender_hp_before, "pvp_bot_attack")
-                hit_heal, heal_effect = _consume_attack_heal(self.active_effects, 0)
-                if hit_heal > 0 and not heal_blocked_by_curse:
-                    healed_now = self.heal_player(0, hit_heal)
-                    if healed_now > 0:
-                        self._append_effect_event(effect_events, f"{str((heal_effect or {}).get('source') or 'Trefferheilung')}: Treffer heilt {healed_now} HP.")
-            if not bot_hits_enemy or int(actual_damage or 0) <= 0:
-                is_critical = False
-
-        self_damage_value = _resolve_self_damage_value(attack.get("self_damage", 0))
-        if self_damage_value > 0:
-            self._apply_non_heal_damage_with_event(
-                effect_events,
-                0,
-                self_damage_value,
-                source=f"{attack_name} / Rückstoß",
-                self_damage=True,
-            )
-
-        trap_self_damage = _consume_attack_self_damage_effect(
-            self.active_effects,
-            0,
-            special_attack=bool(not attack.get("is_standard_attack")),
+        outcome = self._resolve_attack_hit(
+            effect_events,
+            actor_id=actor_id,
+            defender_id=defender_id,
+            attack=attack,
+            attack_index=attack_index,
+            standard_index=standard_idx,
+            attack_name=str(attack_name),
+            context="pvp_bot_attack",
+            is_reload_action=is_reload_action,
+            is_forced_landing=is_forced_landing,
         )
-        if trap_self_damage > 0:
-            self._apply_non_heal_damage_with_event(
-                effect_events,
-                0,
-                trap_self_damage,
-                source="Vorbereiteter Gegeneffekt",
-                self_damage=True,
-            )
-
-        heal_data = attack.get("heal")
-        if heal_data is not None:
-            if heal_blocked_by_curse:
-                self._append_effect_event(effect_events, "Heilung blockiert: Hex-Fluch verhindert diesen Effekt.")
-            else:
-                heal_chance = float(attack.get("heal_chance", 1.0) or 1.0)
-                if random.random() <= heal_chance:
-                    heal_amount = _random_int_from_range(heal_data)
-                    healed_now = self.heal_player(0, heal_amount)
-                    if healed_now > 0:
-                        self._append_effect_event(effect_events, f"Heilung: +{healed_now} HP.")
-
-        # System-Optimierung u.ä.: bedingte Selbstheilung unter X% HP (Bot).
-        _apply_conditional_self_heal(self, 0, attack, effect_events, healing_disabled=heal_blocked_by_curse)
-
-        lifesteal_ratio = float(attack.get("lifesteal_ratio", 0.0) or 0.0)
-        if lifesteal_ratio > 0 and bot_hits_enemy and actual_damage > 0 and not heal_blocked_by_curse:
-            lifesteal_heal = self.heal_player(0, int(round(actual_damage * lifesteal_ratio)))
-            if lifesteal_heal > 0:
-                self._append_effect_event(effect_events, f"Lebensraub: +{lifesteal_heal} HP.")
-
-        self.player1_hp = max(0, self.player1_hp)
-        self.player2_hp = max(0, self.player2_hp)
-
-        # Aktualisiere Kampf-Log
         self.round_counter += 1
-
-        # Erstelle Bot-User-Objekt für das Log
-        bot_user = SimpleBotUser()
-        player_user = _get_member_if_available(message.guild, self.player1_id)
-
+        confusion_applied = False
+        burning_duration_for_dynamic_cooldown: int | None = None
         if not is_reload_action:
             self.activate_delayed_defense_after_attack(
-                0,
+                actor_id,
                 effect_events,
-                attack_landed=bool(bot_hits_enemy and int(actual_damage or 0) > 0),
+                attack_landed=bool(outcome.hits and outcome.damage > 0),
             )
-
-        # SIDE EFFECTS: Apply new effects from bot attack (nur wenn Treffer)
-        effects = attack.get("effects", [])
-        burning_duration_for_dynamic_cooldown: int | None = None
-        for effect in effects:
-            chance = 0.7 if effect.get('type') == 'confusion' else effect.get('chance', 1.0)
-            if random.random() >= chance:
-                continue
-            target = effect.get("target", "enemy")
-            target_id = 0 if target == "self" else self.player1_id
-            eff_type = effect.get("type")
-            if heal_blocked_by_curse and target == "self" and str(eff_type or "").strip().lower() in _CURSE_BLOCKED_HEAL_EFFECTS:
-                self._append_effect_event(effect_events, "Heilung blockiert: Hex-Fluch verhindert diesen Heileffekt.")
-                continue
-            if target != "self" and not bot_hits_enemy and eff_type not in {"stun"}:
-                continue
-            if _apply_word_runtime_effect(self, effect_events, eff_type=str(eff_type), target_id=target_id, attack_name=attack_name):
-                continue
-            if eff_type == "stealth":
-                self.grant_stealth(target_id)
-                self._append_effect_event(effect_events, "Schutz aktiv: Der nächste gegnerische Angriff wird geblockt.")
-            elif _is_dot_effect_type(eff_type):
-                duration, burn_damage = _append_dot_effect(
-                    self.active_effects,
-                    target_id=target_id,
-                    attacker_id=0,
-                    effect_type=eff_type,
-                    duration=effect.get("duration"),
-                    damage=effect.get("damage"),
-                )
-                if attack.get("cooldown_from_burning_plus") is not None:
-                    prev_duration = burning_duration_for_dynamic_cooldown or 0
-                    burning_duration_for_dynamic_cooldown = max(prev_duration, duration)
-                self._append_effect_event(effect_events, f"{_dot_label(eff_type)} aktiv: {burn_damage} Schaden für {duration} Runden.")
-            elif eff_type == 'confusion':
-                self.set_confusion(target_id, 0)
-                self._append_effect_event(effect_events, "Verwirrung wurde angewendet.")
-            elif eff_type == "stun":
-                self.stunned_next_turn[target_id] = True
-                self._append_effect_event(effect_events, "Betäubung: Der Gegner setzt den nächsten Zug aus.")
-            elif eff_type == "damage_boost":
-                amount = _effect_amount(effect, "amount", 0)
-                uses = int(effect.get("uses", 1) or 1)
-                _queue_flat_damage_boost(
-                    self,
-                    effect_events,
-                    target_id=target_id,
-                    applier_id=0,
-                    attack_name=str(attack_name),
-                    amount=amount,
-                    uses=uses,
-                    effect=effect,
-                )
-            elif eff_type == "attack_heal":
-                uses = int(effect.get("uses", 1) or 1)
-                _append_active_effect(self.active_effects, target_id, "attack_heal", 0, amount=effect.get("amount", 0), uses=uses, source=attack_name)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Trefferheilung aktiv: +{_effect_amount_label(effect.get('amount', 0))} HP für {uses} eigene Treffer."))
-            elif eff_type == "damage_multiplier":
-                mult = float(effect.get("multiplier", 1.0) or 1.0)
-                uses = int(effect.get("uses", 1) or 1)
-                self.pending_multiplier[target_id] = max(self.pending_multiplier.get(target_id, 1.0), mult)
-                self.pending_multiplier_uses[target_id] = max(self.pending_multiplier_uses.get(target_id, 0), uses)
-            elif eff_type == "capped_damage_multiplier":
-                _append_active_effect(
-                    self.active_effects,
-                    target_id,
-                    "capped_damage_multiplier",
-                    0,
-                    multiplier=max(1.0, float(effect.get("multiplier", 1.0) or 1.0)),
-                    max_bonus=effect.get("max_bonus", 0),
-                    uses=max(1, int(effect.get("uses", 1) or 1)),
-                    source=attack_name,
-                )
-            elif eff_type == "next_standard_damage_override":
-                _append_active_effect(
-                    self.active_effects,
-                    target_id,
-                    "next_standard_damage_override",
-                    0,
-                    turns=max(1, int(effect.get("turns", 1) or 1)),
-                    damage=effect.get("damage", 0),
-                    source=attack_name,
-                )
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Nächster Standardangriff wird auf {_effect_amount_label(effect.get('damage', 0))} Schaden gesetzt."))
-            elif eff_type == "force_max":
-                uses = int(effect.get("uses", 1) or 1)
-                self.force_max_next[target_id] = max(self.force_max_next.get(target_id, 0), uses)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Nächster Angriff verursacht Maximalschaden."))
-            elif eff_type == "guaranteed_hit":
-                uses = int(effect.get("uses", 1) or 1)
-                self.guaranteed_hit_next[target_id] = max(self.guaranteed_hit_next.get(target_id, 0), uses)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Nächster Angriff trifft garantiert."))
-            elif eff_type == "damage_reduction":
-                percent = float(effect.get("percent", 0.0) or 0.0)
-                turns = int(effect.get("turns", 1) or 1)
-                self.queue_incoming_modifier(target_id, percent=percent, turns=turns, source=attack_name)
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(attack_name, f"Eingehender Schaden reduziert um {int(round(percent * 100))}% ({turns} Runde(n))."),
-                )
-            elif eff_type == "damage_reduction_sequence":
-                sequence = effect.get("sequence", [])
-                if isinstance(sequence, list):
-                    for pct in sequence:
-                        self.queue_incoming_modifier(target_id, percent=float(pct or 0.0), turns=1, source=attack_name)
-                    if sequence:
-                        seq_text = " -> ".join(f"{int(round(float(p) * 100))}%" for p in sequence)
-                        self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Block-Sequenz vorbereitet: {seq_text}."))
-            elif eff_type == "damage_reduction_flat":
-                amount = _effect_amount(effect, "amount", 0)
-                turns = int(effect.get("turns", 1) or 1)
-                self.queue_incoming_modifier(target_id, flat=amount, turns=turns, source=attack_name)
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(attack_name, f"Eingehender Schaden reduziert um {amount} ({turns} Runde(n))."),
-                )
-            elif eff_type == "enemy_next_attack_reduction_percent":
-                percent = float(effect.get("percent", 0.0) or 0.0)
-                turns = int(effect.get("turns", 1) or 1)
-                self.queue_outgoing_attack_modifier(target_id, percent=percent, turns=turns, source=attack_name)
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(attack_name, f"Nächster gegnerischer Angriff: -{int(round(percent * 100))}% Schaden."),
-                )
-            elif eff_type == "enemy_next_attack_reduction_flat":
-                amount = _effect_amount(effect, "amount", 0)
-                turns = int(effect.get("turns", 1) or 1)
-                self.queue_outgoing_attack_modifier(target_id, flat=amount, turns=turns, source=attack_name)
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(attack_name, f"Nächster gegnerischer Angriff: -{amount} Schaden (mit Überlauf-Rückstoß)."),
-                )
-            elif eff_type == "reflect":
-                reduce_percent = float(effect.get("reduce_percent", 0.0) or 0.0)
-                reflect_ratio = float(effect.get("reflect_ratio", 0.0) or 0.0)
-                reflect_flat = effect.get("flat", 0)
-                self.queue_incoming_modifier(
-                    target_id,
-                    percent=reduce_percent,
-                    reflect=reflect_ratio,
-                    flat=0,
-                    turns=1,
-                    source=attack_name,
-                )
-                if self.incoming_modifiers.get(target_id):
-                    self.incoming_modifiers[target_id][-1]["reflect_flat"] = reflect_flat
-                reduce_pct = int(round(max(0.0, reduce_percent) * 100))
-                reflect_pct = int(round(max(0.0, reflect_ratio) * 100))
-                flat_text = f" und {_effect_amount_label(reflect_flat)} fixer Rückschaden ausgelöst werden" if _range_pair(reflect_flat)[1] > 0 else ""
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(
-                        attack_name,
-                        f"Reflexion aktiv: Nächster eingehender Angriff wird um {reduce_pct}% reduziert, {reflect_pct}% des verhinderten Schadens werden zurückgeworfen{flat_text}.",
-                    ),
-                )
-            elif eff_type == "absorb_store":
-                percent = float(effect.get("percent", 0.0) or 0.0)
-                max_store = effect.get("max_store")
-                self.queue_incoming_modifier(
-                    target_id,
-                    percent=percent,
-                    store_ratio=1.0,
-                    max_store=(int(max_store) if max_store is not None else None),
-                    turns=1,
-                    source=attack_name,
-                )
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Absorption aktiv: Verhinderter Schaden wird gespeichert."))
-            elif eff_type == "cap_damage":
-                cap_setting = effect.get("max_damage", 0)
-                if str(cap_setting).strip().lower() == "attack_min":
-                    self.queue_incoming_modifier(target_id, cap="attack_min", turns=1, source=attack_name)
-                    self._append_effect_event(
-                        effect_events,
-                        _effect_source_text(attack_name, "Schadenslimit aktiv: Nächster Treffer wird auf dessen Mindestschaden begrenzt."),
-                    )
-                else:
-                    max_damage = cap_setting
-                    self.queue_incoming_modifier(target_id, cap=max_damage, turns=1, source=attack_name)
-                    self._append_effect_event(
-                        effect_events,
-                        _effect_source_text(attack_name, f"Schadenslimit aktiv: Maximal {_effect_amount_label(max_damage)} Schaden beim nächsten Treffer."),
-                    )
-            elif eff_type == "evade":
-                counter = effect.get("counter", 0)
-                self.queue_incoming_modifier(target_id, evade=True, counter=counter, turns=1, source=attack_name)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Ausweichen aktiv: Der nächste gegnerische Angriff verfehlt."))
-            elif eff_type == "special_lock":
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                # +1 bei Selbst-Sperre gleicht den End-of-Turn-Decrement im selben Zug aus.
-                lock_turns = turns + 1 if target == "self" else turns
-                self.special_lock_next_turn[target_id] = max(self.special_lock_next_turn.get(target_id, 0), lock_turns)
-                self._append_effect_event(effect_events, f"{self._card_name_for(target_id)}: Spezialfähigkeiten für {turns} Runde(n) gesperrt.")
-            elif eff_type in {"enemy_attack_self_damage", "enemy_special_self_damage", "enemy_next_special_self_damage"}:
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                amount = max(0, _effect_amount(effect, "amount", 0))
-                _append_active_effect(self.active_effects, target_id, str(eff_type), 0, turns=turns, amount=amount, source=attack_name)
-                self._append_effect_event(effect_events, f"Vorbereiteter Gegeneffekt: {amount} Selbstschaden beim passenden Angriff.")
-            elif eff_type == "blind":
-                miss_chance = float(effect.get("miss_chance", 0.5) or 0.5)
-                self.blind_next_attack[target_id] = max(self.blind_next_attack.get(target_id, 0.0), miss_chance)
-                self._append_effect_event(effect_events, f"Blendung aktiv: {int(round(miss_chance * 100))}% Verfehlchance beim nächsten Angriff.")
-            elif eff_type == "regen":
-                turns = int(effect.get("turns", 1) or 1)
-                heal = effect.get("heal", 0)
-                self.active_effects[target_id].append({"type": "regen", "duration": turns, "heal": heal, "applier": 0})
-                self._append_effect_event(effect_events, f"Regeneration aktiviert: Heilt sich in den nächsten {turns} Runden jeweils um {heal} HP.")
-            elif eff_type == "heal":
-                heal_data_effect = effect.get("amount", 0)
-                heal_amount = _random_int_from_range(heal_data_effect)
-                healed_effect = self.heal_player(target_id, heal_amount)
-                if healed_effect > 0:
-                    self._append_effect_event(effect_events, f"Heileffekt: +{healed_effect} HP.")
-            elif eff_type == "mix_heal_or_max":
-                _apply_mix_heal_or_max_effect(self, target_id, effect, effect_events)
-            elif eff_type == "delayed_defense_after_next_attack":
-                defense_mode = str(effect.get("defense", "")).strip().lower()
-                counter = effect.get("counter", 0)
-                self.queue_delayed_defense(target_id, defense_mode, counter=counter, source=attack_name)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Schutz vorbereitet: Wird nach dem nächsten eigenen Angriff aktiv."))
-            elif eff_type == "shield":
-                shield_hp = max(1, _effect_amount(effect, "hp", 1))
-                existing_shield = _shield_entry(self.active_effects, target_id)
-                if existing_shield is not None:
-                    _remove_active_effect(self.active_effects, target_id, existing_shield)
-                shield_fields: dict[str, object] = {"hp": shield_hp, "source": attack_name}
-                if effect.get("break_counter") is not None:
-                    shield_fields["break_counter"] = int(effect.get("break_counter", 0) or 0)
-                if effect.get("stun_immunity") is not None:
-                    shield_fields["stun_immunity"] = bool(effect.get("stun_immunity"))
-                if effect.get("max_hits") is not None:
-                    shield_fields["max_hits"] = int(effect.get("max_hits", 0) or 0)
-                _append_active_effect(self.active_effects, target_id, "shield", 0, **shield_fields)
-                self._append_effect_event(effect_events, f"Schild aktiv: {shield_hp} absorbierbarer Schaden.")
-            elif eff_type == "airborne_two_phase":
-                self.start_airborne_two_phase(
-                    target_id,
-                    effect.get("landing_damage", [20, 40]),
-                    effect_events,
-                    landing_attack=(effect.get("landing_attack") if isinstance(effect.get("landing_attack"), dict) else None),
-                    source_attack_index=attack_index if not is_forced_landing else None,
-                    cooldown_turns=int(attack.get("cooldown_turns", 0) or 0),
-                )
-        # Kein separater Log-Eintrag – Effekte werden inline in der Angriffszeile angezeigt
-
+            confusion_applied, burning_duration_for_dynamic_cooldown = self._apply_attack_effects(
+                effect_events,
+                actor_id=actor_id,
+                defender_id=defender_id,
+                attack=attack,
+                attack_index=attack_index,
+                attack_name=str(attack_name),
+                outcome=outcome,
+                is_forced_landing=is_forced_landing,
+            )
+        _record_last_special_attack(
+            self.last_special_attack,
+            actor_id=actor_id,
+            attack_index=attack_index,
+            attacks=attacks,
+            attack=attack,
+            card_name=str(bot_card.get("name") or ""),
+            attack_name=str(attack_name),
+            is_reload_action=is_reload_action,
+            is_forced_landing=is_forced_landing,
+        )
+        self._finish_action(
+            effect_events,
+            actor_id=actor_id,
+            attack=attack,
+            attack_index=attack_index,
+            outcome=outcome,
+            is_reload_action=is_reload_action,
+            is_forced_landing=is_forced_landing,
+            burning_duration=burning_duration_for_dynamic_cooldown,
+        )
         _prepend_action_context_events(
             effect_events,
             action_type=action_type,
-            actual_damage=int(actual_damage or 0),
-            miss_reason=miss_reason,
+            actual_damage=outcome.damage,
+            miss_reason=outcome.miss_reason,
             heal_amount=_extract_heal_amount_from_events(effect_events),
             is_reload_action=is_reload_action,
         )
@@ -7654,168 +7396,54 @@ class BattleView(BaseBattleView):
             bot_card["name"],
             self.player1_card["name"],
             attack_name,
-            actual_damage,
-            is_critical,
-            bot_user,
-            player_user,
+            outcome.damage,
+            outcome.is_critical,
+            SimpleBotUser(),
+            _get_member_if_available(message.guild, self.player1_id),
             self.round_counter,
             self.player1_hp,
-            attacker_remaining_hp=self._hp_for(0),
+            attacker_remaining_hp=self._hp_for(actor_id),
             pre_effect_damage=pre_burn_total,
-            confusion_applied=False,
-            self_hit_damage=(self_damage if not bot_hits_enemy and 'self_damage' in locals() else 0),
-            attacker_status_icons=self._status_icons(0),
-            defender_status_icons=self._status_icons(self.player1_id),
+            confusion_applied=confusion_applied,
+            self_hit_damage=outcome.confusion_self_damage,
+            attacker_status_icons=self._status_icons(actor_id),
+            defender_status_icons=self._status_icons(defender_id),
             effect_events=effect_events,
         )
-        if self.airborne_pending_landing.get(self.player1_id):
-            self._consume_airborne_evade_marker(self.player1_id)
-
-        if (not is_forced_landing) and (not is_reload_action) and attack.get("requires_reload"):
-            self.set_reload_needed(0, attack_index, True)
-
-        if self.special_lock_next_turn.get(0, 0) > 0:
-            self.special_lock_next_turn[0] = max(0, self.special_lock_next_turn.get(0, 0) - 1)
-
-        if not is_forced_landing:
-            # Cooldown für Bot-Attacke
-            dynamic_cooldown_turns = _resolve_dynamic_cooldown_from_burning(
-                attack,
-                burning_duration_for_dynamic_cooldown,
-            )
-            custom_cooldown_turns = _resolve_final_damage_cooldown_turns(attack, actual_damage)
-            starts_after_landing = _starts_cooldown_after_landing(attack)
-            if dynamic_cooldown_turns > 0:
-                current_cd = self.attack_cooldowns[0].get(attack_index, 0)
-                self.attack_cooldowns[0][attack_index] = max(current_cd, dynamic_cooldown_turns)
-                bonus_for_dynamic_cd = max(0, int(attack.get("cooldown_from_burning_plus", 0) or 0))
-                self._append_effect_event(
-                    effect_events,
-                    f"Gammastrahl-Abklingzeit: {dynamic_cooldown_turns} (Effektdauer {burning_duration_for_dynamic_cooldown} + {bonus_for_dynamic_cd}).",
-                )
-            elif (not starts_after_landing) and custom_cooldown_turns > 0:
-                current_cd = self.attack_cooldowns[0].get(attack_index, 0)
-                self.attack_cooldowns[0][attack_index] = max(current_cd, custom_cooldown_turns)
-            elif self.is_strong_attack(base_damage, damage_buff):
-                self.start_attack_cooldown(0, attack_index)
-        else:
-            landing_cd_index = forced_landing_attack.get("cooldown_attack_index")
-            landing_cd_turns = int(forced_landing_attack.get("cooldown_turns", 0) or 0)
-            if isinstance(landing_cd_index, int) and landing_cd_index >= 0 and landing_cd_turns > 0:
-                current_cd = self.attack_cooldowns[0].get(landing_cd_index, 0)
-                self.attack_cooldowns[0][landing_cd_index] = max(current_cd, landing_cd_turns)
+        if self.airborne_pending_landing.get(defender_id):
+            self._consume_airborne_evade_marker(defender_id)
 
         # Der Zug des Bots ist durch - vor der Kampfende-Pruefung, damit auch
         # sein entscheidender letzter Zug in der Mitschrift landet.
         await move_log.schreibe_gemerkten_zug(self)
 
         if self.player1_hp <= 0 or self.player2_hp <= 0:
-            if self.player2_hp <= 0:
-                winner_id = self.player1_id
-                winner_user = _get_member_if_available(message.guild, self.player1_id)
-                winner_card = self.player1_card["name"]
-                loser_id = self.player2_id
-                loser_user = _get_member_if_available(message.guild, self.player2_id)
-                loser_card = self.player2_card["name"]
-            else:
-                winner_id = self.player2_id
-                winner_user = _get_member_if_available(message.guild, self.player2_id)
-                winner_card = self.player2_card["name"]
-                loser_id = self.player1_id
-                loser_user = _get_member_if_available(message.guild, self.player1_id)
-                loser_card = self.player1_card["name"]
-
-            await move_log.setze_ausgang(self.session_id, winner_id)
-
-            if winner_user:
-                winner_mention = winner_user.mention
-            else:
-                winner_mention = "Bot" if winner_id == 0 else f"<@{winner_id}>"
-            if loser_user:
-                loser_mention = loser_user.mention
-            else:
-                loser_mention = "Bot" if loser_id == 0 else f"<@{loser_id}>"
-            winner_embed = self._winner_embed(winner_mention, winner_card, loser_mention, loser_card)
-            await _log_event_safe(
-                "fight_result",
-                guild_id=self._durable_guild_id,
-                channel_id=self._durable_channel_id,
-                thread_id=self._durable_channel_id,
-                session_id=self.session_id,
-                session_kind=self.session_kind,
-                actor_user_id=winner_id,
-                target_user_id=loser_id,
-                hero_name=winner_card,
-                payload={
-                    "winner_id": int(winner_id or 0),
-                    "winner_hero": winner_card,
-                    "loser_id": int(loser_id or 0),
-                    "loser_hero": loser_card,
-                    "rounds": int(self.round_counter),
-                },
+            await self._finish_fight(
+                channel=message.channel, guild=message.guild, message=message, interaction=None, attacker_id=actor_id
             )
-            final_battle_message = message
-            if self.ui_needs_resend:
-                final_battle_message = await self._repost_battle_ui_if_needed(
-                    message.channel,
-                    interaction=None,
-                    current_message=message,
-                    battle_embed=self._thread_finished_embed(),
-                    view=None,
-                    status="completed",
-                )
-            else:
-                try:
-                    await message.edit(embed=self._thread_finished_embed(), view=None)
-                except Exception:
-                    logging.exception("Failed to update fight thread end-state")
-            await self._post_winner_public(message.guild, message.channel, winner_embed)
-            try:
-                await self._send_feedback_prompt(message.channel, message.guild)
-            except Exception:
-                logging.exception("Unexpected error")
-            try:
-                await self.persist_session(
-                    message.channel,
-                    status="completed",
-                    battle_message=final_battle_message,
-                )
-            except Exception:
-                logging.exception("Failed to persist completed fight session")
-            self.stop()
             return
+        await self._hand_turn_to_player(message)
 
-        # Wechsle zu Spieler
+    async def _hand_turn_to_player(self, message: discord.Message, *, notice: str = "") -> None:
+        """Beendet den Zug des Bots: Effekte zählen, Anzeige erneuern, Stand speichern."""
+        _consume_turn_end_decay_effects(self.active_effects, 0)
         self.current_turn = self.player1_id
-
-        # Reduziere Cooldowns für Spieler
         self.reduce_cooldowns(self.player1_id)
-
-        # Aktualisiere Buttons
         await self.update_attack_buttons()
-
-        # Erstelle neues Embed
-        battle_embed = create_battle_embed(
-            self.player1_card,
-            self.player2_card,
-            self.player1_hp,
-            self.player2_hp,
-            self.current_turn,
-            player_user,
-            bot_user,
-            self.active_effects,
-            current_attack_infos=self._current_attack_infos(),
-            recent_log_lines=self._recent_log_lines,
-            highlight_tone=self._last_highlight_tone,
-            enemy_cooldown_lines=self._enemy_cooldown_lines(),
-        )
-
-        # Aktualisiere Kampf-UI
+        battle_embed = self._current_battle_embed(message.guild)
+        if notice:
+            battle_embed.description = (battle_embed.description or "") + f"\n\n{notice}"
         try:
             await message.edit(embed=battle_embed, view=self)
         except (discord.NotFound, discord.Forbidden):
             # Channel/Thread wurde gelöscht – Kampf still beenden.
             return
+        except discord.HTTPException:
+            logging.warning("Kampf-Nachricht nach dem Bot-Zug nicht bearbeitbar, sie wird neu gesendet.", exc_info=True)
+            replacement = await _send_channel_message(message.channel, embed=battle_embed, view=self)
+            message = replacement if replacement is not None else message
+        # Ohne das Speichern wäre der Bot-Zug nach einem Neustart ungeschehen.
+        await self._persist_active(message.channel, message)
 
 class CardSelectView(RestrictedView):
     def __init__(self, user_id, karten_liste, anzahl):
@@ -7934,8 +7562,202 @@ class CardSelectView(RestrictedView):
         await interaction.response.defer()
 
 
-class FightCardSelectView(DurableView):
+async def _remove_buttons(message: discord.Message | None) -> None:
+    """Erledigte Knöpfe wegnehmen, damit niemand mehr ins Leere klickt."""
+    if message is None:
+        return
+    try:
+        await message.edit(view=None)
+    except Exception:
+        logging.exception("Failed to remove buttons from message")
+
+
+class OwnedCardSelectView(DurableView):
+    """Kartenwahl aus der eigenen Sammlung, gemeinsam für Kampf und Missionen.
+
+    Discord zeigt je Menü höchstens 25 Einträge, wer mehr Helden hat, blättert. Gibt es
+    einen Helden in mehreren Styles (Iron-Man), folgt eine zweite Auswahl.
+    """
+
+    # custom_ids nie ändern: Daran erkennt Discord die Knöpfe alter Nachrichten nach einem Neustart.
+    card_select_id = ""
+    card_button_prefix = ""
+    card_placeholder = "Wähle deine Karte..."
+    card_owner_only_text = "Nur der Mission-User kann wählen!"
+    card_cancel_label: str | None = None
+
+    def __init__(
+        self,
+        owner_id: int,
+        card_names: list[str],
+        *,
+        selected_base_name: str | None = None,
+        page: int = 0,
+        current_card_name: str | None = None,
+    ):
+        super().__init__(timeout=None)
+        self._card_owner_id = int(owner_id)
+        self._owned_rows = [(str(name), 1) for name in card_names if str(name).strip()]
+        self.selected_base_name = str(selected_base_name or "").strip() or None
+        self.page = max(0, int(page))
+        self._current_base = base_card_name(current_card_name, cards=karten) if current_card_name else ""
+        # Req. 1.2: die zuletzt gespielte Karte steht vorne.
+        self._grouped_cards = sorted(
+            group_owned_cards_by_base(self._owned_rows, cards=karten),
+            key=lambda group: str(group.get("base_name") or "") != self._current_base,
+        )
+        self._content_before_style: str | None = None
+        self.select = ui.Select(
+            min_values=1,
+            max_values=1,
+            options=[SelectOption(label="Keine Karten verfügbar", value="__none__")],
+            custom_id=self.card_select_id,
+        )
+        self.select.callback = self.select_callback
+        self.prev_button = self._card_button("◀ Zurück", "prev", self._on_prev_page)
+        self.next_button = self._card_button("Weiter ▶", "next", self._on_next_page)
+        self.back_button = self._card_button("◀ Andere Karte", "back", self._on_back)
+        self.cancel_button = self._card_button(
+            self.card_cancel_label or "Abbrechen", "cancel", self._on_cancel, discord.ButtonStyle.danger
+        )
+        self._render()
+
+    def _card_button(self, label: str, action: str, callback, style=discord.ButtonStyle.secondary) -> ui.Button:
+        button = ui.Button(label=label, style=style, custom_id=f"{self.card_button_prefix}:{action}")
+        button.callback = callback
+        return button
+
+    def _page_count(self) -> int:
+        # Bei der Style-Auswahl (eine Basiskarte) gibt es immer nur eine Seite.
+        if self.selected_base_name:
+            return 1
+        return max(1, (len(self._grouped_cards) + 24) // 25)
+
+    def _card_options(self) -> list[SelectOption]:
+        options = []
+        for group in self._grouped_cards[self.page * 25:self.page * 25 + 25]:
+            base_name = str(group.get("base_name") or "")
+            marker = " (aktuell)" if base_name and base_name == self._current_base else ""
+            options.append(SelectOption(label=f"{_group_option_label(group)}{marker}"[:100], value=base_name))
+        return options
+
+    def _style_options(self) -> list[SelectOption]:
+        rows = exact_variant_names_with_amounts(self._owned_rows, self.selected_base_name, cards=karten)
+        return [
+            SelectOption(label=(f"{name} (x{amount})" if amount > 1 else name)[:100], value=name)
+            for name, amount in rows[:25]
+        ]
+
+    def _render(self) -> None:
+        self.clear_items()
+        buttons: list[ui.Button] = []
+        if self.selected_base_name:
+            options = self._style_options()
+            self.select.placeholder = f"Wähle den Style für {self.selected_base_name}..."[:150]
+            buttons.append(self.back_button)
+        else:
+            pages = self._page_count()
+            self.page = min(self.page, pages - 1)
+            options = self._card_options()
+            self.select.placeholder = self.card_placeholder
+            if pages > 1:
+                self.select.placeholder = f"Wähle deine Karte... (Seite {self.page + 1}/{pages})"
+                self.prev_button.disabled = self.page <= 0
+                self.next_button.disabled = self.page >= pages - 1
+                buttons += [self.prev_button, self.next_button]
+        if self.card_cancel_label:
+            buttons.append(self.cancel_button)
+        self.select.options = options or [SelectOption(label="Keine Karten verfügbar", value="__none__")]
+        for item in (self.select, *buttons):
+            self.add_item(item)
+
+    async def _is_owner(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self._card_owner_id:
+            return True
+        await interaction.response.send_message(self.card_owner_only_text, ephemeral=True)
+        return False
+
+    async def _show(self, interaction: discord.Interaction, **changes) -> None:
+        self._render()
+        await interaction.response.edit_message(view=self, **changes)
+        # Seite und Style merken, sonst passen die Knöpfe nach einem Neustart nicht mehr dazu.
+        await _maybe_register_durable_message(interaction.message, self)
+
+    async def _turn_page(self, interaction: discord.Interaction, step: int) -> None:
+        if not await self._is_owner(interaction):
+            return
+        self.page = max(0, self.page + step)
+        await self._show(interaction)
+
+    async def _on_prev_page(self, interaction: discord.Interaction) -> None:
+        await self._turn_page(interaction, -1)
+
+    async def _on_next_page(self, interaction: discord.Interaction) -> None:
+        await self._turn_page(interaction, 1)
+
+    async def _on_back(self, interaction: discord.Interaction) -> None:
+        if not await self._is_owner(interaction):
+            return
+        self.selected_base_name = None
+        await self._show(interaction, content=self._content_before_style or "Wähle deine Karte:")
+
+    @_ein_klick_zur_zeit
+    async def select_callback(self, interaction: discord.Interaction) -> None:
+        if not await self._is_owner(interaction):
+            return
+        picked = str(self.select.values[0] or "").strip()
+        if not picked or picked == "__none__":
+            await interaction.response.send_message("❌ Keine gültige Karte verfügbar.", ephemeral=True)
+            return
+        if self.selected_base_name is None and picked == base_card_name(picked, cards=karten):
+            rows = exact_variant_names_with_amounts(self._owned_rows, picked, cards=karten)
+            if len(rows) > 1:
+                self.selected_base_name = picked
+                self._content_before_style = getattr(interaction.message, "content", None)
+                await self._show(interaction, content=f"Wähle den Style für **{picked}**:")
+                return
+            if rows:
+                picked = rows[0][0]
+        await interaction.response.defer()
+        try:
+            await self._on_card_chosen(interaction, picked)
+        except StartFailed:
+            await _tell_start_failed(interaction)
+            return
+        # Erst jetzt wegnehmen: Scheitert der Start, bleibt das Menü für einen neuen Versuch.
+        await _remove_buttons(interaction.message)
+        self.stop()
+
+    @_ein_klick_zur_zeit
+    async def _on_cancel(self, interaction: discord.Interaction) -> None:
+        if not self._may_cancel(interaction.user.id):
+            await interaction.response.send_message("❌ Das können nur die Beteiligten abbrechen.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        await self.clear_durable_registration()
+        await _remove_buttons(interaction.message)
+        await self._on_cancelled(interaction)
+        self.stop()
+
+    def _may_cancel(self, user_id: int) -> bool:
+        return user_id == self._card_owner_id
+
+    async def _on_card_chosen(self, interaction: discord.Interaction, card_name: str) -> None:
+        raise NotImplementedError
+
+    async def _on_cancelled(self, interaction: discord.Interaction) -> None:
+        raise NotImplementedError
+
+
+class FightCardSelectView(OwnedCardSelectView):
+    """Der Herausgeforderte wählt seine Karte. Abbrechen können beide."""
+
     durable_view_kind = VIEW_KIND_FIGHT_CARD_SELECT
+    card_select_id = "fight_card_select:pick"
+    card_button_prefix = "fight_card_select"
+    card_placeholder = "Wähle deine Karte für den 1v1 Kampf..."
+    card_owner_only_text = "Nur der Herausgeforderte kann die Karte wählen!"
+    card_cancel_label = "Kampf abbrechen"
 
     def __init__(
         self,
@@ -7949,94 +7771,19 @@ class FightCardSelectView(DurableView):
         thread_id: int | None,
         thread_created: bool,
         page: int = 0,
+        request_id: int | None = None,
     ):
-        super().__init__(timeout=None)
+        super().__init__(
+            challenged_id, list(challenged_card_options or []), selected_base_name=selected_base_name, page=page
+        )
         self.challenger_id = challenger_id
         self.challenged_id = challenged_id
         self.challenger_card_name = challenger_card_name
+        self.challenged_card_options = list(challenged_card_options or [])
         self.origin_channel_id = origin_channel_id
         self.thread_id = thread_id
         self.thread_created = thread_created
-        self.challenged_card_options = list(challenged_card_options or [])
-        self.selected_base_name = str(selected_base_name or "").strip() or None
-        grouped_cards = group_owned_cards_by_base([(str(name), 1) for name in self.challenged_card_options], cards=karten)
-        self._grouped_cards = grouped_cards
-        self.page = max(0, int(page))
-        self.select = ui.Select(
-            min_values=1,
-            max_values=1,
-            options=[SelectOption(label="Keine Karten verfügbar", value="__none__")],
-            custom_id="fight_card_select:pick",
-        )
-        self.select.callback = self.select_callback
-        self.prev_button = ui.Button(label="◀ Zurück", style=discord.ButtonStyle.secondary, custom_id="fight_card_select:prev")
-        self.next_button = ui.Button(label="Weiter ▶", style=discord.ButtonStyle.secondary, custom_id="fight_card_select:next")
-        self.prev_button.callback = self._on_prev_page
-        self.next_button.callback = self._on_next_page
-        self._render()
-
-    def _page_count(self) -> int:
-        # Im Style-Auswahlmodus (eine Basiskarte) gibt es immer nur eine Seite.
-        if self.selected_base_name:
-            return 1
-        return max(1, (len(self._grouped_cards) + 24) // 25)
-
-    def _render(self) -> None:
-        self.clear_items()
-        if self.selected_base_name:
-            variant_rows = exact_variant_names_with_amounts(
-                [(str(name), 1) for name in self.challenged_card_options],
-                self.selected_base_name,
-                cards=karten,
-            )
-            options = [
-                SelectOption(
-                    label=(f"{variant_name} (x{amount})" if amount > 1 else variant_name)[:100],
-                    value=variant_name,
-                )
-                for variant_name, amount in variant_rows[:25]
-            ]
-            self.select.placeholder = f"Wähle den Style für {self.selected_base_name}..."
-        else:
-            page_count = self._page_count()
-            self.page = min(max(0, self.page), page_count - 1)
-            start = self.page * 25
-            page_groups = self._grouped_cards[start:start + 25]
-            options = [
-                SelectOption(label=_group_option_label(group)[:100], value=str(group.get("base_name") or ""))
-                for group in page_groups
-            ]
-            if page_count > 1:
-                self.select.placeholder = f"Wähle deine Karte... (Seite {self.page + 1}/{page_count})"
-            else:
-                self.select.placeholder = "Wähle deine Karte für den 1v1 Kampf..."
-        if not options:
-            options = [SelectOption(label="Keine Karten verfügbar", value="__none__")]
-        self.select.options = options
-        self.add_item(self.select)
-        if not self.selected_base_name and self._page_count() > 1:
-            self.prev_button.disabled = self.page <= 0
-            self.next_button.disabled = self.page >= (self._page_count() - 1)
-            self.add_item(self.prev_button)
-            self.add_item(self.next_button)
-
-    async def _on_prev_page(self, interaction: discord.Interaction) -> None:
-        if interaction.user.id != self.challenged_id:
-            await interaction.response.send_message("Nur der Herausgeforderte kann die Karte wählen!", ephemeral=True)
-            return
-        if self.page > 0:
-            self.page -= 1
-        self._render()
-        await interaction.response.edit_message(view=self)
-
-    async def _on_next_page(self, interaction: discord.Interaction) -> None:
-        if interaction.user.id != self.challenged_id:
-            await interaction.response.send_message("Nur der Herausgeforderte kann die Karte wählen!", ephemeral=True)
-            return
-        if self.page < (self._page_count() - 1):
-            self.page += 1
-        self._render()
-        await interaction.response.edit_message(view=self)
+        self.request_id = request_id
 
     def durable_payload(self) -> dict[str, Any]:
         return {
@@ -8049,49 +7796,36 @@ class FightCardSelectView(DurableView):
             "thread_id": self.thread_id,
             "thread_created": self.thread_created,
             "page": self.page,
+            "request_id": self.request_id,
         }
 
-    async def select_callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.challenged_id:
-            await interaction.response.send_message("Nur der Herausgeforderte kann die Karte wählen!", ephemeral=True)
-            return
-        selected_name = str(self.select.values[0] or "").strip()
-        if not selected_name or selected_name == "__none__":
-            await interaction.response.send_message("❌ Keine gültige Karte verfügbar.", ephemeral=True)
-            return
-        if self.selected_base_name is None:
-            self.selected_base_name = selected_name
-            variant_rows = exact_variant_names_with_amounts(
-                [(str(name), 1) for name in self.challenged_card_options],
-                self.selected_base_name,
-                cards=karten,
-            )
-            if len(variant_rows) > 1:
-                self._render()
-                await interaction.response.edit_message(
-                    content=f"Wähle den Style für **{self.selected_base_name}**:",
-                    view=self,
-                )
-                return
-            if variant_rows:
-                selected_name = variant_rows[0][0]
-        await interaction.response.defer()
-        try:
-            if interaction.message is not None:
-                await interaction.message.edit(view=None)
-        except Exception:
-            logging.exception("Failed to clear fight card select view")
+    def _may_cancel(self, user_id: int) -> bool:
+        return user_id in (self.challenger_id, self.challenged_id)
+
+    async def _on_card_chosen(self, interaction: discord.Interaction, card_name: str) -> None:
         await _start_fight_battle_from_card_selection(
             interaction,
             challenger_id=self.challenger_id,
             challenged_id=self.challenged_id,
             challenger_card_name=self.challenger_card_name,
-            challenged_card_name=selected_name,
+            challenged_card_name=card_name,
             origin_channel_id=self.origin_channel_id,
             thread_id=self.thread_id,
             thread_created=self.thread_created,
         )
-        self.stop()
+        await _stop_challenge_reminder(self.request_id)
+
+    async def _on_cancelled(self, interaction: discord.Interaction) -> None:
+        await _stop_challenge_reminder(self.request_id)
+        await _safe_send_channel(
+            interaction,
+            interaction.channel,
+            content=(
+                f"<@{self.challenger_id}> <@{self.challenged_id}> — "
+                f"der Kampf wurde von {interaction.user.mention} abgebrochen."
+            ),
+        )
+        await _maybe_delete_fight_thread(self.thread_id, self.thread_created)
 
 
 # Neue Suchfunktion-Klassen
@@ -8157,8 +7891,8 @@ class UserSearchModal(RestrictedModal):
             )
             return
 
-        # Zeige Ergebnisse (max 25)
-        if len(matches) <= 25:
+        # Discord zeigt höchstens 25 Einträge je Menü, der Bot zählt mit.
+        if len(matches) <= (24 if self.include_bot_option else 25):
             options = []
             if self.include_bot_option:
                 options.append(SelectOption(label="🤖 Bot", value="bot"))
@@ -8714,6 +8448,31 @@ async def _delete_managed_thread_after_delay(thread: discord.Thread, delay_secon
     except Exception:
         logging.exception("Unexpected error")
 
+async def _close_mission_thread(channel: object) -> None:
+    """Thread einer Mission schließen, die gar nicht erst begonnen hat."""
+    if isinstance(channel, discord.Thread) and await is_managed_thread(channel.id):
+        await _maybe_delete_fight_thread(channel.id, True)
+
+
+async def _find_open_mission_thread(guild_id: int, user_id: int) -> discord.Thread | None:
+    """Thread einer Mission, die der Spieler weder angenommen noch abgelehnt hat."""
+    for row in await get_pending_mission_requests():
+        if int(row["user_id"]) != int(user_id) or int(row["guild_id"] or 0) != int(guild_id):
+            continue
+        if not row["message_id"] and int(row["created_at"] or 0) < time.time() - 120:
+            await claim_mission_request(int(row["id"]), "expired")  # Die Nachricht mit den Knöpfen kam nie an
+            continue
+        try:
+            channel = await _fetch_channel_or_none(int(row["channel_id"] or 0))
+        except DiscordUnavailable:
+            return None
+        if isinstance(channel, discord.Thread) and await is_channel_allowed_ids(guild_id, channel.id, channel.parent_id):
+            return channel
+        # Thread gelöscht oder Kanal nicht mehr freigegeben: Dort kann niemand mehr klicken.
+        await claim_mission_request(int(row["id"]), "expired")
+    return None
+
+
 async def _maybe_delete_fight_thread(thread_id: int | None, thread_created: bool) -> None:
     if not thread_created or not thread_id:
         return
@@ -8898,6 +8657,15 @@ async def _create_required_private_mission_thread(interaction: discord.Interacti
         )
         return None
 
+async def _stop_challenge_reminder(request_id: int | None) -> None:
+    if not request_id:
+        return
+    try:
+        await afk_tracker.delete_state(f"challenge:{request_id}")
+    except Exception:
+        logging.exception("Failed to delete reminder of challenge %s", request_id)
+
+
 async def _start_fight_card_selection_from_challenge(
     interaction: discord.Interaction,
     *,
@@ -8907,21 +8675,23 @@ async def _start_fight_card_selection_from_challenge(
     origin_channel_id: int | None,
     thread_id: int | None,
     thread_created: bool,
-) -> None:
+    request_id: int | None = None,
+) -> bool:
+    """Fragt den Herausgeforderten nach seiner Karte. ``True`` = das Menü steht im Thread."""
     if interaction.guild is None:
         await interaction.followup.send(SERVER_ONLY, ephemeral=True)
-        return
+        return False
     send_channel = await _resolve_thread_channel_or_fallback(thread_id, interaction.channel)
     if thread_id and _thread_id_for_channel(send_channel) != thread_id:
         await interaction.followup.send("❌ Der private Kampf-Thread ist nicht mehr verfügbar. Bitte erneut herausfordern.", ephemeral=True)
         await _maybe_delete_fight_thread(thread_id, thread_created)
-        return
+        return False
     challenger = await _get_member_safe(interaction.guild, challenger_id)
     challenged = await _get_member_safe(interaction.guild, challenged_id)
     if not challenger or not challenged:
         await interaction.followup.send("❌ Nutzer nicht gefunden. Bitte erneut herausfordern.", ephemeral=True)
         await _maybe_delete_fight_thread(thread_id, thread_created)
-        return
+        return False
     challenger_card = await get_karte_by_name(challenger_card_name)
     if not challenger_card:
         await _safe_send_channel(
@@ -8930,7 +8700,7 @@ async def _start_fight_card_selection_from_challenge(
             content=f"❌ Karte von {challenger.mention} nicht gefunden. Bitte erneut herausfordern.",
         )
         await _maybe_delete_fight_thread(thread_id, thread_created)
-        return
+        return False
     gegner_karten_liste = _sort_user_cards_like_karten(
         _filter_owned_cards_for_current_mode(await get_user_karten(challenged.id))
     )
@@ -8941,7 +8711,7 @@ async def _start_fight_card_selection_from_challenge(
             content=f"❌ {challenged.mention} hat keine Karten! Kampf abgebrochen.",
         )
         await _maybe_delete_fight_thread(thread_id, thread_created)
-        return
+        return False
     option_names = [name for name, _amount in gegner_karten_liste]
     gegner_card_select_view = FightCardSelectView(
         challenger.id,
@@ -8951,18 +8721,27 @@ async def _start_fight_card_selection_from_challenge(
         origin_channel_id=origin_channel_id,
         thread_id=thread_id,
         thread_created=thread_created,
+        request_id=request_id,
     )
-    if await _safe_send_channel(
-        interaction,
-        send_channel,
-        content=(
-            f"{challenged.mention}, wähle deine Karte für den 1v1 Kampf:\n"
-            f"Herausforderer-Karte: **{_fight_challenge_card_label(challenger_card_name)}**"
-            f"{await _design_hinweis(challenged.id, option_names)}"
-        ),
-        view=gegner_card_select_view,
-    ) is None:
-        return
+    try:
+        await _send_or_fail(
+            interaction,
+            send_channel,
+            content=(
+                f"{challenged.mention}, wähle deine Karte für den 1v1 Kampf:\n"
+                f"Herausforderer-Karte: **{_fight_challenge_card_label(challenger_card_name)}**"
+                f"{await _design_hinweis(challenged.id, option_names)}"
+            ),
+            view=gegner_card_select_view,
+        )
+    except StartFailed:
+        gegner_card_select_view.stop()
+        await _safe_send_interaction_ephemeral(
+            interaction, "❌ Die Kartenwahl konnte nicht gesendet werden. Bitte erneut herausfordern."
+        )
+        await _maybe_delete_fight_thread(thread_id, thread_created)
+        return False
+    return True
 
 
 async def _start_fight_battle_from_card_selection(
@@ -9057,9 +8836,12 @@ async def _start_fight_battle_from_card_selection(
         highlight_tone=battle_view._last_highlight_tone,
         enemy_cooldown_lines=battle_view._enemy_cooldown_lines(),
     )
-    battle_message = await _safe_send_channel(interaction, send_channel, embed=embed, view=battle_view)
-    if battle_message is not None:
-        await battle_view.persist_session(send_channel, status="active", battle_message=battle_message)
+    try:
+        battle_message = await _send_or_fail(interaction, send_channel, embed=embed, view=battle_view)
+    except StartFailed:
+        battle_view.stop()
+        raise
+    await battle_view.persist_session(send_channel, status="active", battle_message=battle_message)
     # Req. 13: AFK-Markierung für PvP-Kampfrunden. Der Herausforderer ist zuerst am Zug.
     # Bleibt der aktive Spieler zu lange inaktiv, pingt der AFK-Loop ihn (ab Runde 3 auch beide).
     if isinstance(send_channel, discord.Thread):
@@ -9168,6 +8950,7 @@ async def _begin_mission_thread_flow(interaction: discord.Interaction, mission_d
             thread,
             content=f"{interaction.user.mention} ❌ Du hast keine Karten für die Mission!",
         )
+        await _close_mission_thread(thread)
         return
     select_view = MissionStartCardSelectView(
         interaction.user.id,
@@ -9213,8 +8996,24 @@ async def _start_mission_wave_in_thread(
     encounters = _mission_encounters(mission_data)
     total_waves = max(wave_num, len(encounters), int(mission_state.get("total_waves", mission_data.get("waves", 1)) or 1))
     mission_data["waves"] = total_waves
+    slot_claimed = False
     if wave_num == 1 and not bool(mission_state.get("mission_counted")) and not bool(mission_state.get("is_admin", False)):
-        await increment_mission_count(interaction.user.id)
+        if not await claim_mission_slot(interaction.user.id):
+            # /mission prüft das Limit nur beim Öffnen. Wer mehrere Missionen offen hat,
+            # wird erst hier gestoppt. Die Mission geht dabei nicht verloren: Der
+            # Start-Knopf kommt neu und funktioniert am nächsten Tag.
+            await _safe_send_channel(
+                interaction,
+                interaction.channel,
+                content=game_ui_texts.MISSION_LIMIT_BEIM_START.format(anzahl=MISSIONEN_PRO_TAG),
+                view=MissionEncounterPreviewView(
+                    interaction.user.id,
+                    _strip_mission_preview_keys(mission_state),
+                    _preview_mode_for_next_wave(mission_state),
+                ),
+            )
+            return None
+        slot_claimed = True
         mission_state["mission_counted"] = True
         mission_data["mission_counted"] = True
     mission_enemy = _mission_encounter_for_wave(mission_data, wave_num)
@@ -9270,12 +9069,20 @@ async def _start_mission_wave_in_thread(
     log_message = await _safe_send_channel(interaction, interaction.channel, embed=create_battle_log_embed())
     if isinstance(log_message, discord.Message):
         mission_view.battle_log_message = log_message
-    battle_message = await _safe_send_channel(
-        interaction,
-        interaction.channel,
-        embed=mission_view.create_current_embed(),
-        view=mission_view,
-    )
+    try:
+        battle_message = await _send_or_fail(
+            interaction,
+            interaction.channel,
+            embed=mission_view.create_current_embed(),
+            view=mission_view,
+        )
+    except StartFailed:
+        mission_view.stop()
+        if slot_claimed:
+            await release_mission_slot(interaction.user.id)
+            mission_state["mission_counted"] = False
+            mission_data["mission_counted"] = False
+        raise
     if isinstance(battle_message, discord.Message):
         await mission_view.persist_session(interaction.channel, status="active", battle_message=battle_message)
     return mission_view
@@ -9322,12 +9129,8 @@ class ChallengeResponseView(DurableView):
         if not await claim_fight_request(self.request_id, "accepted"):
             await interaction.response.send_message("❌ Diese Kampf-Anfrage ist nicht mehr offen.", ephemeral=True)
             return
-        # Req. 13: Challenge-AFK-Timer endet mit der Annahme.
-        try:
-            await afk_tracker.delete_state(f"challenge:{self.request_id}")
-        except Exception:
-            logging.exception("Failed to delete challenge AFK state on accept")
         await interaction.response.defer()
+        await _remove_buttons(interaction.message)
         thread: discord.Thread | None = None
         try:
             if self.thread_id:
@@ -9347,6 +9150,7 @@ class ChallengeResponseView(DurableView):
             challenged_member = interaction.guild.get_member(self.challenged_id) if interaction.guild is not None else None
             replacement_thread = await _create_required_private_fight_thread(interaction, challenged=challenged_member)
             if replacement_thread is None:
+                await _stop_challenge_reminder(self.request_id)
                 await interaction.followup.send("❌ Der private Kampf-Thread konnte nicht wiederhergestellt werden. Bitte erneut herausfordern.", ephemeral=True)
                 return
             thread = replacement_thread
@@ -9356,7 +9160,7 @@ class ChallengeResponseView(DurableView):
             await thread.add_user(interaction.user)
         except Exception:
             logging.exception("Failed to add challenged user to fight thread")
-        await _start_fight_card_selection_from_challenge(
+        waiting_for_card = await _start_fight_card_selection_from_challenge(
             interaction,
             challenger_id=self.challenger_id,
             challenged_id=self.challenged_id,
@@ -9364,7 +9168,22 @@ class ChallengeResponseView(DurableView):
             origin_channel_id=self.origin_channel_id,
             thread_id=self.thread_id,
             thread_created=self.thread_created,
+            request_id=self.request_id,
         )
+        if waiting_for_card:
+            # Die Erinnerung läuft ab jetzt neu, bis die Karte gewählt ist. Früher endete sie
+            # hier, und ein vergessener Kampf blieb für immer liegen.
+            try:
+                await afk_tracker.create_challenge_state(
+                    battle_id=f"challenge:{self.request_id}",
+                    thread_id=self.thread_id,
+                    challenger_id=self.challenger_id,
+                    acceptor_id=self.challenged_id,
+                )
+            except Exception:
+                logging.exception("Failed to restart challenge reminder after accept")
+        else:
+            await _stop_challenge_reminder(self.request_id)
         self.stop()
 
     @ui.button(label="Ablehnen", style=discord.ButtonStyle.danger, custom_id="fight_challenge:decline")
@@ -9375,11 +9194,10 @@ class ChallengeResponseView(DurableView):
         if not await claim_fight_request(self.request_id, "declined"):
             await interaction.response.send_message("❌ Diese Kampf-Anfrage ist nicht mehr offen.", ephemeral=True)
             return
-        try:
-            await afk_tracker.delete_state(f"challenge:{self.request_id}")
-        except Exception:
-            logging.exception("Failed to delete challenge AFK state on decline")
+        await _stop_challenge_reminder(self.request_id)
+        # Erst antworten, dann aufräumen: Discord wartet höchstens 3 Sekunden.
         await interaction.response.send_message("Kampf abgelehnt.", ephemeral=True)
+        await _remove_buttons(interaction.message)
         try:
             await _safe_send_channel(
                 interaction,
@@ -9401,11 +9219,9 @@ class ChallengeResponseView(DurableView):
             await interaction.response.send_message("❌ Diese Kampf-Anfrage ist nicht mehr offen.", ephemeral=True)
             return
         # Req. 12.5: AFK-Pings sofort stoppen, bevor weitere Cleanup-Verarbeitung läuft.
-        try:
-            await afk_tracker.delete_state(f"challenge:{self.request_id}")
-        except Exception:
-            logging.exception("Failed to delete AFK state on challenge cancel")
+        await _stop_challenge_reminder(self.request_id)
         await interaction.response.send_message("Challenge abgebrochen.", ephemeral=True)
+        await _remove_buttons(interaction.message)
         try:
             await _safe_send_channel(
                 interaction,
@@ -9776,10 +9592,26 @@ class FightFeedbackView(DurableView):
             logging.exception("Unexpected error")
 
 # Helper: Check Admin (Admins oder Owner/Dev)
+def _parse_id_list(raw: str | None) -> frozenset[int]:
+    return frozenset(int(part) for part in re.split(r"[\s,;]+", str(raw or "")) if part.isdigit())
+
+
+# Karten, Dust, Designs und Einladungslimit gelten auf allen Servern gemeinsam. Ohne diese
+# Liste darf der Besitzer JEDES Servers, auf dem der Bot ist, sie sich selbst geben.
+# Eintragen in die .env, z. B.: KARTENBOT_VERTRAUTE_SERVER=123456789012345678
+TRUSTED_GUILD_IDS = _parse_id_list(os.getenv("KARTENBOT_VERTRAUTE_SERVER"))
+
+
+def _is_trusted_guild(guild_id: int) -> bool:
+    return not TRUSTED_GUILD_IDS or int(guild_id) in TRUSTED_GUILD_IDS
+
+
 async def is_admin(interaction):
     # Bot-Owner/Dev dürfen Admin-Commands nutzen (auch ohne Serverrechte)
     if await is_owner_or_dev(interaction):
         return True
+    if interaction.guild is not None and not _is_trusted_guild(interaction.guild.id):
+        return False
     member = _interaction_member_or_none(interaction)
     # Prüfe ob User Admin-Berechtigung hat ODER Server-Owner ist ODER spezielle Rollen hat
     if interaction.user.id == (interaction.guild.owner_id if interaction.guild else 0):
@@ -9847,13 +9679,6 @@ def _normalize_rarity_key(raw_value: str | None) -> str:
         "ö": "oe",
         "ü": "ue",
         "ß": "ss",
-        "ä": "ae",
-        "ö": "oe",
-        "ü": "ue",
-        "ß": "ss",
-        "ä": "ae",
-        "ö": "oe",
-        "ü": "ue",
     }
     for old, new in replacements.items():
         value = value.replace(old, new)
@@ -10090,7 +9915,7 @@ FUSE_CARD_ACTION_SEARCH = "search"
 FUSE_CARD_ACTION_BROWSE_ALL = "browse_all"
 FUSE_CARD_ACTION_BACK = "back"
 FUSE_CARD_EMPTY = "__none__"
-FUSE_OWNER_LOCKED_TEXT = 'Nur die Person, die "/verbessern" gestartet hat, kann dieses Men? benutzen.'
+FUSE_OWNER_LOCKED_TEXT = 'Nur die Person, die "/verbessern" gestartet hat, kann dieses Menü benutzen.'
 
 
 def _attack_upgrade_step(attack: dict) -> int:
@@ -10310,7 +10135,7 @@ class FuseCardSearchModal(FuseFlowModal):
         matches = _search_fuse_card_groups(self.user_karten, search_query)
         if not matches:
             await interaction.response.send_message(
-                f'? Keine passenden Helden f?r "{search_query}" gefunden.',
+                f'❌ Keine passenden Helden für "{search_query}" gefunden.',
                 ephemeral=True,
             )
             return
@@ -10452,7 +10277,7 @@ class FuseCardSelectView(FuseFlowView):
                 title="📚 Alle Helden durchsuchen",
                 guidance=(
                     f"Seite **{self.page + 1}** von **{self._page_count()}**.\n"
-                    'W?hle einen Helden oder nutze oben "Zur?ck".'
+                    "Wähle einen Helden."
                 ),
             )
         if self.mode == "search":
@@ -10996,6 +10821,7 @@ class FuseMultiplierSelect(ui.Select):
             options=options,
         )
 
+    @_ein_klick_zur_zeit
     async def callback(self, interaction: discord.Interaction):
         await defer_interaction(interaction, ephemeral=True)
         choice = str(self.values[0] or "")
@@ -11054,7 +10880,7 @@ async def _apply_fuse_multi_upgrade_legacy(
     Wendet ``multiplier`` Aufwertungs-Schritte als **eine atomare Operation** an
     (Req. 6.13): ``total_dust_cost = multiplier × cost_per_step`` wird in einem
     einzigen ``spend_infinitydust``-Aufruf abgebucht und ``total_gain =
-    multiplier × base_step`` in einem einzigen ``add_card_buff``-Aufruf gewährt.
+    multiplier × base_step`` in einem einzigen ``add_card_buff_capped``-Aufruf gewährt.
     Schlägt der Stat-Apply-Schritt fehl, wird der gesamte Dust-Betrag in einem
     Zug refundiert — der Spieler bleibt also entweder im vollständig
     aufgewerteten Zustand oder unverändert. Anschließend wird ein
@@ -11092,22 +10918,33 @@ async def _apply_fuse_multi_upgrade_legacy(
         attack_for_stat = attacks[attack_number - 1]
         attack_name = str(attack_for_stat.get("name") or f"Attacke {attack_number}")
 
-    # Vorher-Werte (Req. 6.11): Buffs vor der Aufwertung laden, um prev_value
-    # exakt zu kennen. Bei DB-Fehler nehmen wir 0 als Defaults und loggen.
-    try:
-        prior_user_buffs = await get_card_buffs(user_id, selected_card)
-    except Exception:
-        logging.exception(
-            "Failed to load prior buffs for %s before multi-upgrade", selected_card
-        )
-        prior_user_buffs = []
+    # Das Menü kann Minuten alt sein. Deshalb hier mit dem jetzigen Stand rechnen, sonst
+    # ließe sich die Obergrenze mit mehreren offenen Menüs beliebig überschreiten.
+    prior_user_buffs = await get_card_buffs(user_id, selected_card)
     prior_total_health, prior_damage_map = battle_state.summarize_card_buffs(
         prior_user_buffs
     )
+    _step, cap_remaining = _fuse_resolve_stat_context(
+        karte_data=karte_data, user_buffs=prior_user_buffs, stat_choice=stat_choice
+    )
+    if int(multiplier) * int(base_step) > cap_remaining:
+        await send_interaction_response(interaction, content=game_ui_texts.VERBESSERN_GRENZE, ephemeral=True)
+        return
+    owned_bases = {
+        base_card_name(name, cards=karten)
+        for name, amount in await get_user_karten(user_id)
+        if amount > 0
+    }
+    if base_card_name(selected_card, cards=karten) not in owned_bases:
+        await send_interaction_response(
+            interaction, content=f"❌ Du hast **{selected_card}** nicht mehr.", ephemeral=True
+        )
+        return
+    current_bonus = int(prior_total_health if is_hp else prior_damage_map.get(int(attack_number), 0))
 
     # Atomares Persistieren (Req. 6.13, Task 6.7): statt N Einzel-Schritten
     # buchen wir die gesamten Dust-Kosten in EINEM `spend_infinitydust`-Aufruf
-    # ab und gewähren den gesamten Stat-Gain in EINEM `add_card_buff`-Aufruf.
+    # ab und gewähren den gesamten Stat-Gain in EINEM `add_card_buff_capped`-Aufruf.
     # Schlägt das Apply nach dem Spend fehl, refundieren wir den vollen Betrag
     # — der Spieler bleibt damit immer entweder vollständig aufgewertet oder
     # unverändert.
@@ -11135,13 +10972,15 @@ async def _apply_fuse_multi_upgrade_legacy(
         )
         return
 
+    applied = False
     try:
-        await add_card_buff(
+        applied = await add_card_buff_capped(
             user_id,
             selected_card,
             buff_type,
             attack_number,
             total_gain,
+            max_total=current_bonus + cap_remaining,
         )
     except Exception:
         logging.exception(
@@ -11150,6 +10989,7 @@ async def _apply_fuse_multi_upgrade_legacy(
             selected_card,
             total_dust_cost,
         )
+    if not applied:
         try:
             await add_infinitydust(user_id, total_dust_cost)
         except Exception:
@@ -11266,6 +11106,7 @@ async def _apply_fuse_multi_upgrade_legacy(
 
 class InviteConfirmationView(DurableView):
     durable_view_kind = VIEW_KIND_INVITE_CONFIRM
+    durable_exclusive = False  # Mehrere Einladungen können im selben Kanal offen sein
 
     def __init__(self, pending_id: int, *, need_admin_gate: bool):
         super().__init__(timeout=None)
@@ -11327,6 +11168,7 @@ class InviteConfirmationView(DurableView):
         _apply_item_media(embed, "infinitydust", thumbnail=True)
         return embed
 
+    @_ein_klick_zur_zeit
     async def _cb_inviter(self, interaction: discord.Interaction):
         row = await load_invite_pending(self.pending_id)
         if not row or str(row.get("status") or "") != "pending":
@@ -11339,6 +11181,7 @@ class InviteConfirmationView(DurableView):
         await interaction.response.defer()
         await self._after_flag(interaction)
 
+    @_ein_klick_zur_zeit
     async def _cb_invitee(self, interaction: discord.Interaction):
         row = await load_invite_pending(self.pending_id)
         if not row or str(row.get("status") or "") != "pending":
@@ -11351,6 +11194,7 @@ class InviteConfirmationView(DurableView):
         await interaction.response.defer()
         await self._after_flag(interaction)
 
+    @_ein_klick_zur_zeit
     async def _cb_admin(self, interaction: discord.Interaction):
         row = await load_invite_pending(self.pending_id)
         if not row or str(row.get("status") or "") != "pending":
@@ -11369,6 +11213,28 @@ class InviteConfirmationView(DurableView):
     async def _after_flag(self, interaction: discord.Interaction):
         result = await finalize_invite_pending_if_ready(self.pending_id, alpha_enabled=ALPHA_PHASE_ENABLED)
         msg = interaction.message
+        blocked = str((result or {}).get("blocked") or "")
+        if blocked == "already_invited":
+            await self.clear_durable_registration()
+            self.stop()
+            try:
+                if msg is not None:
+                    await msg.edit(content=game_ui_texts.INVITE_ALREADY_COUNTED, embed=None, view=None)
+            except Exception:
+                logging.exception("Failed to close duplicate invite message")
+            return
+        if blocked == "needs_admin":
+            # Die Schwelle wurde erst erreicht, während diese Einladung offen war.
+            row = await load_invite_pending(self.pending_id)
+            if msg is not None and row:
+                gated = InviteConfirmationView(self.pending_id, need_admin_gate=True)
+                try:
+                    await msg.edit(embed=self._status_embed(row), view=gated)
+                    await _maybe_register_durable_message(msg, gated)
+                    self.stop()
+                except Exception:
+                    logging.exception("Failed to add admin approval to invite message")
+            return
         if result:
             await self.clear_durable_registration()
             inv_id = int(result["inviter_id"])
@@ -11447,6 +11313,18 @@ async def _send_private_invite_design_reward(
         logging.exception("Failed to DM invite card reward")
 
 
+async def _delete_old_invite_message(guild: discord.Guild, invite: dict[str, Any]) -> None:
+    message_id = int(invite.get("message_id") or 0)
+    channel = guild.get_channel_or_thread(int(invite.get("channel_id") or 0))
+    if not message_id or channel is None:
+        return
+    await delete_durable_view(message_id=message_id)
+    try:
+        await channel.get_partial_message(message_id).delete()
+    except discord.HTTPException:
+        logging.info("Alte Einladungs-Nachricht %s nicht mehr löschbar", message_id)
+
+
 async def _fetch_guild_member(guild: discord.Guild, user_id: int) -> discord.Member | None:
     member = guild.get_member(int(user_id))
     if member is not None:
@@ -11478,48 +11356,37 @@ async def _invitee_age_error(guild: discord.Guild, invitee_id: int) -> str | Non
 
 
 class InviteUserSelectView(RestrictedView):
-    def __init__(self, requester_id: int, mode: str, available_user_ids: list[int]):
-        super().__init__(timeout=None)
+    def __init__(self, requester_id: int, mode: str):
+        super().__init__(timeout=600)
         self.requester_id = int(requester_id)
         self.mode = str(mode or "invitee")
-        self.add_item(InviteUserSelect(self.requester_id, self.mode, available_user_ids))
+        self.add_item(InviteUserSelect(self.requester_id, self.mode))
 
 
-class InviteUserSelect(ui.Select):
-    def __init__(self, requester_id: int, mode: str, available_user_ids: list[int]):
+class InviteUserSelect(ui.UserSelect):
+    """Mitgliedersuche von Discord. Ein selbst gebautes Menü zeigt höchstens 25 Leute."""
+
+    def __init__(self, requester_id: int, mode: str):
         self.requester_id = int(requester_id)
         self.mode = str(mode or "invitee")
-        options: list[SelectOption] = []
-        for user_id in available_user_ids[:25]:
-            user = bot.get_user(int(user_id))
-            if user:
-                primary_name = safe_display_name(user, fallback=f"<@{user_id}>")
-                username = escape_display_text(getattr(user, "name", ""), fallback=primary_name)
-                display_name = f"{primary_name} ({username})"
-            else:
-                display_name = f"Unbekannt (<@{user_id}>)"
-            options.append(
-                SelectOption(
-                    label=display_name[:100],
-                    value=str(user_id),
-                    description="Einladung bestätigen",
-                    emoji="🎁",
-                )
-            )
-        if not options:
-            options.append(SelectOption(label="Keine Spieler verfügbar", value="none"))
-        placeholder = "Wähle den Eingeladenen" if self.mode == "inviter" else "Wähle deinen Einlader"
-        super().__init__(placeholder=placeholder, options=options)
+        super().__init__(
+            placeholder="Wen hast du eingeladen? (Name eintippen)"
+            if self.mode == "inviter"
+            else "Wer hat dich eingeladen? (Name eintippen)",
+            min_values=1,
+            max_values=1,
+        )
 
+    @_ein_klick_zur_zeit
     async def callback(self, interaction: discord.Interaction):
         if interaction.user.id != self.requester_id:
             await interaction.response.send_message("❌ Nur du kannst deine Auswahl treffen.", ephemeral=True)
             return
-        if self.values[0] == "none":
-            await interaction.response.send_message("❌ Keine Spieler verfügbar!", ephemeral=True)
+        selected_user = self.values[0]
+        selected_user_id = int(selected_user.id)
+        if getattr(selected_user, "bot", False):
+            await interaction.response.send_message("❌ Bots zählen nicht als Einladung.", ephemeral=True)
             return
-
-        selected_user_id = int(self.values[0])
         if selected_user_id == self.requester_id:
             await interaction.response.send_message("❌ Du kannst dich nicht selbst auswählen.", ephemeral=True)
             return
@@ -11546,57 +11413,59 @@ class InviteUserSelect(ui.Select):
             await interaction.response.send_message(f"❌ {age_error}", ephemeral=True)
             return
 
+        if await was_already_invited(guild.id, invitee_id):
+            await interaction.response.send_message(game_ui_texts.INVITE_ALREADY_COUNTED, ephemeral=True)
+            return
         existing = await find_existing_invite_pair(guild.id, inviter_id, invitee_id)
+        if existing and str(existing.get("status") or "") == "completed":
+            await interaction.response.send_message(
+                "❌ Diese Einladung ist schon abgeschlossen.", ephemeral=True
+            )
+            return
+
         if existing:
-            status = str(existing.get("status") or "pending")
-            await interaction.response.send_message(
-                f"❌ Für diese zwei Personen gibt es bereits eine Einladung mit Status **{status}**.",
-                ephemeral=True,
+            # Noch offen: neu posten statt ablehnen. Sonst wäre das Paar für immer blockiert,
+            # sobald jemand die alte Nachricht löscht.
+            pending_id = int(existing["id"])
+            need_admin_gate = bool(int(existing.get("need_admin") or 0))
+            await _delete_old_invite_message(guild, existing)
+        else:
+            invitee_member = await _fetch_guild_member(guild, invitee_id)
+            invitee_is_admin = bool(invitee_member and any(role.permissions.administrator for role in invitee_member.roles))
+            prior = await get_invite_completed_count(inviter_id)
+            need_admin_gate = prior >= ADMIN_APPROVAL_FROM
+            pending_id, created = await create_invite_pending(
+                guild_id=guild.id,
+                channel_id=interaction.channel.id,
+                created_by_id=interaction.user.id,
+                mode=self.mode,
+                inviter_id=inviter_id,
+                invitee_id=invitee_id,
+                invitee_is_admin=invitee_is_admin,
+                need_admin=need_admin_gate,
             )
-            return
-
-        invitee_member = await _fetch_guild_member(guild, invitee_id)
-        invitee_is_admin = bool(invitee_member and any(role.permissions.administrator for role in invitee_member.roles))
-        prior = await get_invite_completed_count(inviter_id)
-        need_admin_gate = prior >= 5
-
-        pending_id, created = await create_invite_pending(
-            guild_id=guild.id,
-            channel_id=interaction.channel.id,
-            created_by_id=interaction.user.id,
-            mode=self.mode,
-            inviter_id=inviter_id,
-            invitee_id=invitee_id,
-            invitee_is_admin=invitee_is_admin,
-            need_admin=need_admin_gate,
-        )
-        if not created:
-            await interaction.response.send_message(
-                "❌ Für diese zwei Personen gibt es bereits eine offene oder abgeschlossene Einladung.",
-                ephemeral=True,
-            )
-            return
-
-        inviter_u = bot.get_user(inviter_id)
-        invitee_u = bot.get_user(invitee_id)
-        im = inviter_u.mention if inviter_u else f"<@{inviter_id}>"
-        em = invitee_u.mention if invitee_u else f"<@{invitee_id}>"
-        admin_note = game_ui_texts.INVITE_ADMIN_NOTE if need_admin_gate else ""
-        embed = discord.Embed(
-            title=game_ui_texts.INVITE_CONFIRM_TITLE,
-            description=game_ui_texts.INVITE_CONFIRM_DESCRIPTION.format(
-                invitee=em,
-                inviter=im,
-                admin_note=admin_note,
-            ),
-            color=0x9D4EDD,
-        )
-        _apply_item_media(embed, "infinitydust", thumbnail=True)
+            if not created:
+                await interaction.response.send_message(
+                    "❌ Für diese zwei Personen gibt es bereits eine offene oder abgeschlossene Einladung.",
+                    ephemeral=True,
+                )
+                return
 
         confirm_view = InviteConfirmationView(pending_id, need_admin_gate=need_admin_gate)
+        embed = confirm_view._status_embed(await load_invite_pending(pending_id) or {
+            "inviter_id": inviter_id, "invitee_id": invitee_id, "need_admin": int(need_admin_gate),
+            "inviter_ok": 0, "invitee_ok": 0, "admin_ok": 0,
+        })
         sent = await _safe_send_channel(interaction, interaction.channel, embed=embed, view=confirm_view)
-        if sent is not None:
-            await set_invite_pending_message_id(pending_id, sent.id)
+        if sent is None:
+            # Ohne Nachricht kann niemand bestätigen, das Paar bliebe für immer gesperrt.
+            await cancel_invite_pending(pending_id)
+            await _safe_send_interaction_ephemeral(
+                interaction, "❌ Die Bestätigung konnte hier nicht gepostet werden. Bitte versuch es in einem anderen Kanal."
+            )
+            return
+        await set_invite_pending_message_id(pending_id, sent.id)
+        self.view.stop()
 
         try:
             await interaction.response.edit_message(
@@ -12382,6 +12251,7 @@ class MissionAcceptView(DurableView):
             await interaction.response.send_message("❌ Diese Missions-Anfrage ist nicht mehr offen.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
+        await _remove_buttons(interaction.message)
         await _begin_mission_thread_flow(interaction, self.mission_data, self.is_admin)
         self.stop()
 
@@ -12394,11 +12264,18 @@ class MissionAcceptView(DurableView):
             await interaction.response.send_message("❌ Diese Missions-Anfrage ist nicht mehr offen.", ephemeral=True)
             return
         await interaction.response.send_message("Mission abgelehnt.", ephemeral=True)
+        await self.clear_durable_registration()
+        await _remove_buttons(interaction.message)
+        await _close_mission_thread(interaction.channel)
         self.stop()
 
 # View für initiale Missions-Kartenwahl
-class MissionStartCardSelectView(DurableView):
+class MissionStartCardSelectView(OwnedCardSelectView):
     durable_view_kind = VIEW_KIND_MISSION_CARD_SELECT
+    card_select_id = "mission_card_select:start"
+    card_button_prefix = "mission_card_select"
+    card_placeholder = "Wähle deine Karte für die Mission..."
+    card_cancel_label = "Mission abbrechen"
 
     def __init__(
         self,
@@ -12408,44 +12285,13 @@ class MissionStartCardSelectView(DurableView):
         is_admin: bool,
         user_karten: list[str] | None = None,
         selected_base_name: str | None = None,
+        page: int = 0,
     ):
-        super().__init__(timeout=None)
+        super().__init__(user_id, list(user_karten or []), selected_base_name=selected_base_name, page=page)
         self.user_id = user_id
         self.mission_data = mission_data
         self.is_admin = is_admin
-        self.user_karten = [str(name) for name in (user_karten or []) if str(name).strip()]
-        self.selected_base_name = str(selected_base_name or "").strip() or None
-        if self.selected_base_name:
-            variant_rows = exact_variant_names_with_amounts(
-                [(name, 1) for name in self.user_karten],
-                self.selected_base_name,
-                cards=karten,
-            )
-            options = [
-                SelectOption(
-                    label=(f"{variant_name} (x{amount})" if amount > 1 else variant_name)[:100],
-                    value=variant_name,
-                )
-                for variant_name, amount in variant_rows[:25]
-            ]
-        else:
-            grouped_cards = group_owned_cards_by_base([(name, 1) for name in self.user_karten], cards=karten)
-            options = [SelectOption(label=_group_option_label(group)[:100], value=str(group.get("base_name") or "")) for group in grouped_cards[:25]]
-        if not options:
-            options = [SelectOption(label="Keine Karten verfügbar", value="__none__")]
-        self.select = ui.Select(
-            placeholder=(
-                f"Wähle den Style für {self.selected_base_name}..."
-                if self.selected_base_name
-                else "Wähle deine Karte für die Mission..."
-            ),
-            min_values=1,
-            max_values=1,
-            options=options,
-            custom_id="mission_card_select:start",
-        )
-        self.select.callback = self.select_callback
-        self.add_item(self.select)
+        self.user_karten = [name for name, _amount in self._owned_rows]
 
     def durable_payload(self) -> dict[str, Any]:
         return {
@@ -12454,49 +12300,14 @@ class MissionStartCardSelectView(DurableView):
             "is_admin": self.is_admin,
             "user_karten": list(self.user_karten),
             "selected_base_name": self.selected_base_name,
+            "page": self.page,
         }
 
-    async def select_callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("Nur der Mission-User kann wählen!", ephemeral=True)
-            return
-        selected_name = str(self.select.values[0] or "").strip()
-        if not selected_name or selected_name == "__none__":
-            await interaction.response.send_message("❌ Keine gültige Karte verfügbar.", ephemeral=True)
-            return
-        if self.selected_base_name is None:
-            self.selected_base_name = selected_name
-            variant_rows = exact_variant_names_with_amounts(
-                [(name, 1) for name in self.user_karten],
-                self.selected_base_name,
-                cards=karten,
-            )
-            if len(variant_rows) > 1:
-                self.select.placeholder = f"Wähle den Style für {self.selected_base_name}..."
-                self.select.options = [
-                    SelectOption(
-                        label=(f"{variant_name} (x{amount})" if amount > 1 else variant_name)[:100],
-                        value=variant_name,
-                    )
-                    for variant_name, amount in variant_rows[:25]
-                ]
-                await interaction.response.edit_message(
-                    content=f"Wähle den Style für **{self.selected_base_name}**:",
-                    view=self,
-                )
-                return
-            if variant_rows:
-                selected_name = variant_rows[0][0]
-        await interaction.response.defer()
-        try:
-            if interaction.message is not None:
-                await interaction.message.edit(view=None)
-        except Exception:
-            logging.exception("Failed to clear mission start card select view")
+    async def _on_card_chosen(self, interaction: discord.Interaction, card_name: str) -> None:
         initial_state = {
             "mission_data": _json_clone(self.mission_data),
             "is_admin": self.is_admin,
-            "selected_card_name": selected_name,
+            "selected_card_name": card_name,
             "next_wave": 1,
             "total_waves": int(self.mission_data.get("waves", 1) or 1),
         }
@@ -12506,8 +12317,10 @@ class MissionStartCardSelectView(DurableView):
             self.user_id,
             _preview_mode_for_next_wave(initial_state),
         )
-        self.stop()
 
+    async def _on_cancelled(self, interaction: discord.Interaction) -> None:
+        await _safe_send_channel(interaction, interaction.channel, content=game_ui_texts.MISSION_VOR_START_ABGEBROCHEN)
+        await _close_mission_thread(interaction.channel)
 
 class MissionPauseView(DurableView):
     durable_view_kind = VIEW_KIND_MISSION_PAUSE
@@ -12540,6 +12353,7 @@ class MissionPauseView(DurableView):
             "mission_state": _json_clone(self.mission_state),
         }
 
+    @_ein_klick_zur_zeit
     async def select_callback(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("Nur der Mission-User kann wählen!", ephemeral=True)
@@ -12547,75 +12361,47 @@ class MissionPauseView(DurableView):
         choice = str(self.select.values[0] or "").strip()
         await interaction.response.defer()
         try:
-            if interaction.message is not None:
-                await interaction.message.edit(view=None)
-        except Exception:
-            logging.exception("Failed to clear mission pause view")
-        if choice == "change":
-            user_karten = _sort_user_cards_like_karten(
-                _filter_owned_cards_for_current_mode(await get_user_karten(self.user_id))
-            )
-            next_view = MissionNewCardSelectView(self.user_id, user_karten, mission_state=self.mission_state)
-            hinweis = await _design_hinweis(self.user_id, [name for name, _amount in user_karten])
-            await _safe_send_channel(interaction, interaction.channel, content=f"Wähle eine neue Karte:{hinweis}", view=next_view)
-        else:
-            await _continue_mission_after_pause_or_card_pick(interaction, self.mission_state, self.user_id)
+            if choice == "change":
+                user_karten = _sort_user_cards_like_karten(
+                    _filter_owned_cards_for_current_mode(await get_user_karten(self.user_id))
+                )
+                next_view = MissionNewCardSelectView(self.user_id, user_karten, mission_state=self.mission_state)
+                hinweis = await _design_hinweis(self.user_id, [name for name, _amount in user_karten])
+                await _send_or_fail(interaction, interaction.channel, content=f"Wähle eine neue Karte:{hinweis}", view=next_view)
+            else:
+                await _continue_mission_after_pause_or_card_pick(interaction, self.mission_state, self.user_id)
+        except StartFailed:
+            await _tell_start_failed(interaction)
+            return
+        await _remove_buttons(interaction.message)
         self.stop()
 
 
-class MissionNewCardSelectView(DurableView):
+class MissionNewCardSelectView(OwnedCardSelectView):
     durable_view_kind = VIEW_KIND_MISSION_NEW_CARD_SELECT
+    card_select_id = "mission_new_card_select:pick"
+    card_button_prefix = "mission_new_card_select"
+    card_placeholder = "Wähle eine neue Karte..."
 
-    def __init__(self, user_id, user_karten, *, mission_state: dict[str, Any], selected_base_name: str | None = None):
-        super().__init__(timeout=None)
+    def __init__(
+        self,
+        user_id,
+        user_karten,
+        *,
+        mission_state: dict[str, Any],
+        selected_base_name: str | None = None,
+        page: int = 0,
+    ):
+        super().__init__(
+            user_id,
+            [normalize_owned_card_name(karte_name, cards=karten) for karte_name, _amount in user_karten],
+            selected_base_name=selected_base_name,
+            page=page,
+            current_card_name=str(mission_state.get("selected_card_name") or ""),
+        )
         self.user_id = user_id
         self.mission_state = mission_state
-        self.user_karten = [normalize_owned_card_name(karte_name, cards=karten) for karte_name, _amount in user_karten]
-        self.selected_base_name = str(selected_base_name or "").strip() or None
-        if self.selected_base_name:
-            variant_rows = exact_variant_names_with_amounts(
-                [(name, 1) for name in self.user_karten],
-                self.selected_base_name,
-                cards=karten,
-            )
-            options = [
-                SelectOption(
-                    label=(f"{variant_name} (x{amount})" if amount > 1 else variant_name)[:100],
-                    value=variant_name,
-                )
-                for variant_name, amount in variant_rows[:25]
-            ]
-        else:
-            grouped_cards = group_owned_cards_by_base([(name, 1) for name in self.user_karten], cards=karten)
-            # Req. 1.2: ursprünglich gewählte Karte mit Marker "(aktuell)" als erste Option.
-            raw_selected = str(self.mission_state.get("selected_card_name") or "")
-            current_base = base_card_name(raw_selected, cards=karten) if raw_selected else ""
-            ordered = sorted(
-                grouped_cards,
-                key=lambda g: 0 if str(g.get("base_name") or "") == current_base else 1,
-            )
-            options = []
-            for group in ordered[:25]:
-                base_name = str(group.get("base_name") or "")
-                label = _group_option_label(group)
-                if base_name and base_name == current_base:
-                    label = f"{label} (aktuell)"
-                options.append(SelectOption(label=label[:100], value=base_name))
-        if not options:
-            options = [SelectOption(label="Keine Karten verfügbar", value="__none__")]
-        self.select = ui.Select(
-            placeholder=(
-                f"Wähle den Style für {self.selected_base_name}..."
-                if self.selected_base_name
-                else "Wähle eine neue Karte..."
-            ),
-            min_values=1,
-            max_values=1,
-            options=options,
-            custom_id="mission_new_card_select:pick",
-        )
-        self.select.callback = self.select_callback
-        self.add_item(self.select)
+        self.user_karten = [name for name, _amount in self._owned_rows]
 
     def durable_payload(self) -> dict[str, Any]:
         return {
@@ -12623,54 +12409,21 @@ class MissionNewCardSelectView(DurableView):
             "user_karten": [[name, 1] for name in self.user_karten],
             "mission_state": _json_clone(self.mission_state),
             "selected_base_name": self.selected_base_name,
+            "page": self.page,
         }
 
-    async def select_callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("Nur der Mission-User kann wählen!", ephemeral=True)
-            return
-        selected_name = str(self.select.values[0] or "").strip()
-        if not selected_name or selected_name == "__none__":
-            await interaction.response.send_message("❌ Keine gültige Karte verfügbar.", ephemeral=True)
-            return
-        if self.selected_base_name is None:
-            self.selected_base_name = selected_name
-            variant_rows = exact_variant_names_with_amounts(
-                [(name, 1) for name in self.user_karten],
-                self.selected_base_name,
-                cards=karten,
-            )
-            if len(variant_rows) > 1:
-                self.select.placeholder = f"Wähle den Style für {self.selected_base_name}..."
-                self.select.options = [
-                    SelectOption(
-                        label=(f"{variant_name} (x{amount})" if amount > 1 else variant_name)[:100],
-                        value=variant_name,
-                    )
-                    for variant_name, amount in variant_rows[:25]
-                ]
-                await interaction.response.edit_message(
-                    content=f"Wähle den Style für **{self.selected_base_name}**:",
-                    view=self,
-                )
-                return
-            if variant_rows:
-                selected_name = variant_rows[0][0]
-        await interaction.response.defer()
-        try:
-            if interaction.message is not None:
-                await interaction.message.edit(view=None)
-        except Exception:
-            logging.exception("Failed to clear mission new-card select view")
+    async def _on_card_chosen(self, interaction: discord.Interaction, card_name: str) -> None:
         next_state = dict(self.mission_state)
-        next_state["selected_card_name"] = selected_name
+        next_state["selected_card_name"] = card_name
         await _continue_mission_after_pause_or_card_pick(interaction, next_state, self.user_id)
-        self.stop()
 
+class MissionBossReviveView(DurableView):
+    """Nach einer Boss-Niederlage. Bleibt gültig, bis der Spieler sich entscheidet, auch über einen Neustart."""
 
-class MissionBossReviveView(RestrictedView):
+    durable_view_kind = VIEW_KIND_MISSION_BOSS_REVIVE
+
     def __init__(self, user_id: int, mission_state: dict[str, Any], *, cost: int, mode: str):
-        super().__init__(timeout=300)
+        super().__init__(timeout=None)
         self.user_id = int(user_id)
         self.mission_state = _json_clone(mission_state)
         self.cost = max(0, int(cost))
@@ -12679,14 +12432,27 @@ class MissionBossReviveView(RestrictedView):
             self.mode = "revive_continue"
 
         label = f"Für {self.cost} Unit wiederbeleben"
-        self.revive_button = ui.Button(label=label[:80], style=discord.ButtonStyle.success)
+        self.revive_button = ui.Button(
+            label=label[:80], style=discord.ButtonStyle.success, custom_id="mission_boss_revive:revive"
+        )
         self.revive_button.callback = self.revive
         self.add_item(self.revive_button)
 
-        self.cancel_button = ui.Button(label="Mission beenden", style=discord.ButtonStyle.danger)
+        self.cancel_button = ui.Button(
+            label="Mission beenden", style=discord.ButtonStyle.danger, custom_id="mission_boss_revive:cancel"
+        )
         self.cancel_button.callback = self.cancel
         self.add_item(self.cancel_button)
 
+    def durable_payload(self) -> dict[str, Any]:
+        return {
+            "user_id": self.user_id,
+            "mission_state": _json_clone(self.mission_state),
+            "cost": self.cost,
+            "mode": self.mode,
+        }
+
+    @_ein_klick_zur_zeit
     async def revive(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("Nur der Mission-User kann das nutzen!", ephemeral=True)
@@ -12696,20 +12462,26 @@ class MissionBossReviveView(RestrictedView):
             return
 
         await interaction.response.defer()
+        started = None
         try:
-            if interaction.message is not None:
-                await interaction.message.edit(view=None)
-        except Exception:
-            logging.exception("Failed to clear mission boss revive view")
-
-        await _safe_send_channel(
-            interaction,
-            interaction.channel,
-            content=f"✅ {self.cost} Unit ausgegeben. Bosskampf wird fortgesetzt.",
-        )
-        await _start_mission_wave_in_thread(interaction, mission_state=_dict_str_any(self.mission_state))
+            started = await _start_mission_wave_in_thread(interaction, mission_state=_dict_str_any(self.mission_state))
+        except StartFailed:
+            logging.warning("Wiederbeleben von %s: Discord hat den Kampf nicht angenommen", self.user_id)
+        finally:
+            if started is None:
+                await add_units(self.user_id, self.cost)
+        if started is None:
+            # Die Knöpfe bleiben stehen, damit man es gleich noch einmal versuchen kann.
+            await _safe_send_interaction_ephemeral(
+                interaction,
+                f"❌ Der Bosskampf konnte nicht starten. Du hast deine {self.cost} Unit zurück, versuch es gleich noch einmal.",
+            )
+            return
+        await _remove_buttons(interaction.message)
+        await _safe_send_interaction_ephemeral(interaction, f"✅ {self.cost} Unit ausgegeben. Der Bosskampf geht weiter.")
         self.stop()
 
+    @_ein_klick_zur_zeit
     async def cancel(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("Nur der Mission-User kann das nutzen!", ephemeral=True)
@@ -12848,6 +12620,7 @@ class MissionEncounterPreviewView(DurableView):
         if msg is not None and isinstance(getattr(msg, "guild", None), discord.Guild):
             await _maybe_register_durable_message(msg, self)
 
+    @_ein_klick_zur_zeit
     async def _cb_next(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("Nur der Mission-User kann das steuern!", ephemeral=True)
@@ -12861,12 +12634,14 @@ class MissionEncounterPreviewView(DurableView):
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
         await self._touch_durable(interaction)
 
+    @_ein_klick_zur_zeit
     async def _cb_start(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("Nur der Mission-User kann das steuern!", ephemeral=True)
             return
         await self._finalize_wave_start(interaction)
 
+    @_ein_klick_zur_zeit
     async def _cb_hero(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("Nur der Mission-User kann das steuern!", ephemeral=True)
@@ -12874,14 +12649,7 @@ class MissionEncounterPreviewView(DurableView):
         if not self._allows_card_change():
             await interaction.response.send_message(game_ui_texts.PREVIEW_CHANGE_NOT_AVAILABLE, ephemeral=True)
             return
-        msg = interaction.message
         await interaction.response.defer()
-        await self.clear_durable_registration()
-        try:
-            if msg is not None:
-                await msg.edit(view=None)
-        except Exception:
-            logging.exception("Failed to clear mission encounter preview (hero)")
         ms = _strip_mission_preview_keys(self.mission_state)
         md = _dict_str_any(ms.get("mission_data"))
         user_karten = _sort_user_cards_like_karten(
@@ -12907,27 +12675,28 @@ class MissionEncounterPreviewView(DurableView):
             content = game_ui_texts.MISSION_SELECT_NEW_CARD_PROMPT
             embed = None
         content += await _design_hinweis(self.user_id, [name for name, _amount in user_karten])
-        await _safe_send_channel(
-            interaction,
-            interaction.channel,
-            content=content,
-            embed=embed,
-            view=select_view,
-        )
+        try:
+            await _send_or_fail(interaction, interaction.channel, content=content, embed=embed, view=select_view)
+        except StartFailed:
+            select_view.stop()
+            await _tell_start_failed(interaction)
+            return
+        await self._close_preview(interaction)
+
+    async def _close_preview(self, interaction: discord.Interaction) -> None:
+        await self.clear_durable_registration()
+        await _remove_buttons(interaction.message)
         self.stop()
 
     async def _finalize_wave_start(self, interaction: discord.Interaction):
-        msg = interaction.message
         await interaction.response.defer()
-        await self.clear_durable_registration()
-        try:
-            if msg is not None:
-                await msg.edit(view=None)
-        except Exception:
-            logging.exception("Failed to clear mission encounter preview")
         ms = _strip_mission_preview_keys(self.mission_state)
-        await _start_mission_wave_in_thread(interaction, mission_state=ms)
-        self.stop()
+        try:
+            await _start_mission_wave_in_thread(interaction, mission_state=ms)
+        except StartFailed:
+            await _tell_start_failed(interaction)
+            return
+        await self._close_preview(interaction)
 
 
 # View für Mission-Kämpfe (interaktiv)
@@ -12972,7 +12741,6 @@ class MissionBattleView(BaseBattleView):
         self.round_counter = 0
         self.battle_log_message: discord.Message | None = None
         self._battle_log_text_cache = ""
-        self._last_log_edit_ts = 0.0
 
         # Buff-Speicher
         self.health_bonus = 0
@@ -13116,14 +12884,7 @@ class MissionBattleView(BaseBattleView):
             status=status,
             payload=self.serialize_session_payload(),
         )
-        if self._durable_message_id is not None:
-            await upsert_durable_view(
-                guild_id=guild.id,
-                channel_id=channel_id,
-                message_id=self._durable_message_id,
-                view_kind=self.durable_view_kind,
-                payload=self.durable_payload(),
-            )
+        await self._sync_durable_registration(status)
         # v2.3.5: AFK-Markierung auch in Missions-Threads. Bei jeder aktiven Persistierung
         # (Wellenstart + nach jedem Spielerzug) wird der Timer neu gesetzt; bleibt der Spieler
         # zu lange inaktiv, pingt der AFK-Loop ihn im Thread an.
@@ -13323,6 +13084,7 @@ class MissionBattleView(BaseBattleView):
                 if revive_mode == "revive_continue":
                     revive_state["bot_hp"] = max(1, int(self.bot_hp))
                     revive_state["bot_max_hp"] = int(self.bot_max_hp)
+                await self.persist_session(interaction.channel, status="failed")
                 current_units = await get_units(self.user_id)
                 after_units = max(0, current_units - cost)
                 embed = discord.Embed(
@@ -13710,44 +13472,6 @@ class MissionBattleView(BaseBattleView):
     def mission_is_strong_attack(self, attack_damage, damage_buff: int = 0) -> bool:
         return battle_state.is_strong_attack(attack_damage, damage_buff)
 
-    def _status_icons(self, target_id: int) -> str:
-        return battle_state.status_icons(self.active_effects, target_id)
-
-    async def _safe_edit_battle_log(self, embed) -> None:
-        # v2.3.12: Log-Text immer zwischenspeichern (auch wenn die Nachricht fehlt oder
-        # ein Edit fehlschlägt), damit "Kampf-Log per DM" nach Missions-Ende funktioniert.
-        # Vorher blieb _battle_log_text_cache leer -> "Für diesen Kampf ist kein Log verfügbar".
-        try:
-            self._battle_log_text_cache = str(getattr(embed, "description", "") or "")
-        except Exception:
-            pass
-        if not self.battle_log_message:
-            return
-        try:
-            last_ts = float(getattr(self, "_last_log_edit_ts", 0.0) or 0.0)
-        except Exception:
-            last_ts = 0.0
-        now = time.monotonic()
-        if now - last_ts < 0.9:
-            await asyncio.sleep(0.9 - (now - last_ts))
-        for attempt in range(2):
-            try:
-                await self.battle_log_message.edit(embed=embed)
-                self._last_log_edit_ts = time.monotonic()
-                return
-            except discord.NotFound:
-                self.battle_log_message = None
-                return
-            except discord.Forbidden:
-                self.battle_log_message = None
-                return
-            except Exception as e:
-                if getattr(e, "status", None) == 429:
-                    await asyncio.sleep(_rate_limit_delay_from_error(e, attempt))
-                    continue
-                logging.exception("Failed to edit battle log")
-                return
-
     def is_attack_on_cooldown_user(self, attack_index: int) -> bool:
         return battle_state.is_attack_on_cooldown(self.user_attack_cooldowns, attack_index)
 
@@ -13759,34 +13483,6 @@ class MissionBattleView(BaseBattleView):
 
     def start_attack_cooldown_bot(self, attack_index: int, turns: int = 1) -> None:
         battle_state.start_attack_cooldown(self.bot_attack_cooldowns, attack_index, turns=turns)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     def _apply_outgoing_attack_modifiers_with_details(
         self,
@@ -13807,68 +13503,13 @@ class MissionBattleView(BaseBattleView):
         )
         return reduced_damage, overflow_self_damage
 
-
-
-
-
-    def _append_incoming_resolution_events(
-        self,
-        effect_events: list[str],
-        *,
-        defender_name: str,
-        raw_damage: int,
-        final_damage: int,
-        reflected_damage: int,
-        dodged: bool,
-        counter_damage: int,
-        modifier_details: dict[str, object] | None = None,
-        absorbed_before: int | None = None,
-        absorbed_after: int | None = None,
-    ) -> None:
-        defender = str(defender_name or "Verteidiger").strip() or "Verteidiger"
-        modifier_source = str((modifier_details or {}).get("source") or "").strip()
-        source_suffix = f" durch {_effect_source_name(modifier_source)}" if modifier_source else ""
-        if dodged:
-            self._append_effect_event(effect_events, f"Ausweichen{source_suffix}: Angriff vollständig verfehlt.")
-        elif final_damage < raw_damage:
-            self._append_effect_event(
-                effect_events,
-                _damage_transition_text(
-                    int(raw_damage),
-                    int(final_damage),
-                    source=modifier_source or None,
-                    context="Schutzwirkung",
-                ),
-            )
-
-        if reflected_damage > 0:
-            if modifier_source:
-                self._append_effect_event(
-                    effect_events,
-                    f"Reflexion{source_suffix} durch {defender}: {int(reflected_damage)} Schaden zurückgeworfen.",
-                )
-            else:
-                self._append_effect_event(
-                    effect_events,
-                    f"Spiegeldimension/Reflexion durch {defender}: {int(reflected_damage)} Schaden zurückgeworfen.",
-                )
-        if counter_damage > 0:
-            self._append_effect_event(effect_events, f"Konter{source_suffix} durch {defender}: {int(counter_damage)} Schaden.")
-
-        if (
-            absorbed_before is not None
-            and absorbed_after is not None
-            and int(absorbed_after) > int(absorbed_before)
-        ):
-            gained = int(absorbed_after) - int(absorbed_before)
-            self._append_effect_event(effect_events, f"Absorption{source_suffix} durch {defender}: {gained} Schaden gespeichert.")
-
-
     def reduce_cooldowns_user(self) -> None:
-        battle_state.reduce_cooldowns(self.user_attack_cooldowns)
+        if not _consume_cooldown_freeze(self.active_effects, self.user_id):
+            battle_state.reduce_cooldowns(self.user_attack_cooldowns)
 
     def reduce_cooldowns_bot(self) -> None:
-        battle_state.reduce_cooldowns(self.bot_attack_cooldowns)
+        if not _consume_cooldown_freeze(self.active_effects, 0):
+            battle_state.reduce_cooldowns(self.bot_attack_cooldowns)
 
     def update_attack_buttons_mission(self) -> None:
         # Finde alle vier Angriffs-Buttons in den Zeilen 0 und 1
@@ -13995,6 +13636,7 @@ class MissionBattleView(BaseBattleView):
 
     # Blaue Buttons unten
     @ui.button(label="Abbrechen", style=discord.ButtonStyle.secondary, row=2, custom_id="mission_battle:cancel")
+    @_ein_klick_zur_zeit
     async def cancel(self, interaction: discord.Interaction, button: ui.Button):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message("Du bist nicht an diesem Kampf beteiligt!", ephemeral=True)
@@ -14023,12 +13665,65 @@ class MissionBattleView(BaseBattleView):
 
     # Entfernt: Platzhalter-Button
 
+    def _attacks_for(self, player_id: int) -> list[dict[str, Any]]:
+        source = self.attacks if player_id == self.user_id else self.bot_card.get("attacks", [])
+        return [atk for atk in source if isinstance(atk, dict)]
+
+    def _cooldowns_for(self, player_id: int) -> dict[int, int]:
+        return self.user_attack_cooldowns if player_id == self.user_id else self.bot_attack_cooldowns
+
+    def _cooldown_drops_before_next_turn(self, player_id: int) -> bool:
+        # Beide Abklingzeiten sinken nach dem Gegnerzug, also nur beim Spieler vor dem nächsten Zug.
+        return player_id == self.user_id
+
+    def _adjust_damage_before_shield(self, effect_events: list[str], *, actor_id: int, defender_id: int, damage: int) -> int:
+        if actor_id != self.user_id:
+            return damage
+        return self._consume_kingpin_information(effect_events, damage)
+
+    def _after_hit(self, effect_events: list[str], *, actor_id: int, damage: int) -> None:
+        if actor_id == self.user_id:
+            self._apply_on_hit_passives(effect_events, damage_dealt=damage)
+
+    def _heal_data_for(self, actor_id: int, attack: dict[str, Any], attack_name: str) -> object:
+        heal_data = attack.get("heal")
+        if actor_id == self.user_id:
+            return heal_data
+        if (
+            str(self.bot_card.get("name") or "").strip().lower() == "kingpin"
+            and str(attack_name or "").strip() == "Bestechungs-Versuch"
+        ):
+            # v2.3.5 (2026-05-31, Balance-Notiz): deutlich abgeschwächt – 20 HP wenn der
+            # Spieler in der Vorrunde 0 Schaden gemacht hat, sonst 15 HP (vorher 30/35).
+            heal_data = [20, 20] if int(self._last_player_damage_dealt or 0) <= 0 else [15, 15]
+        # Req. 17.6/17.7: MODOK „Berechnete Heilung" heilt 30 statt 15, wenn der Spieler
+        # in der vorherigen Runde eine Cooldown-Fähigkeit eingesetzt hat.
+        boosted_heal = attack.get("heal_if_player_used_cd_last_round")
+        if boosted_heal is not None and bool(self.mission_data.get("player_used_cd_last_round")):
+            heal_data = [int(boosted_heal), int(boosted_heal)]
+        return heal_data
+
+    def _limit_heal(self, effect_events: list[str], *, actor_id: int, amount: int) -> int:
+        # Req. 20.4 (Agatha „Darkhold-Fluch"): die nächste heilende Spielerfähigkeit
+        # heilt 0 HP; der Effekt läuft mit dieser Auflösung ab.
+        if actor_id == self.user_id and amount > 0 and bool(self.mission_data.get("player_heal_negation_pending")):
+            self.mission_data["player_heal_negation_pending"] = False
+            self._append_effect_event(effect_events, "Darkhold-Fluch: Heilung wird negiert (0 HP).")
+            return 0
+        return amount
+
+    def _apply_mode_specific_effect(self, effect_events: list[str], *, eff_type: str, target_id: int) -> bool:
+        if eff_type != "next_player_heal_negation":
+            return False
+        # Verbraucht wird der Marker in _limit_heal.
+        self.mission_data["player_heal_negation_pending"] = True
+        self._append_effect_event(effect_events, "Darkhold-Fluch: Die nächste heilende Fähigkeit des Spielers heilt 0 HP.")
+        return True
+
+    @_ein_klick_zur_zeit
     async def execute_attack(self, interaction: discord.Interaction, attack_index: int):
-        # PvE-Zug-Orchestrierung (Spieler vs. Boss-KI). Gleiche Kernschritte wie das
-        # PvP-Pendant (BattleView.execute_attack, Mixin-Pipeline), zusätzlich aber:
-        # _mission_actor_turn-Wechsel player↔bot, Bot-KI-Zugauswahl, Wellen-Abschluss und
-        # die Boss-Hooks (_apply_agatha_action_pattern, _apply_modok_neural_feedback,
-        # Kingpin/Green-Goblin/Maestro). Darum bewusst NICHT mit PvP zusammengeführt.
+        # Missionszug: Angriff des Spielers, danach der Gegnerzug (_run_enemy_turns).
+        # Wie im 1v1 kommen zuerst alle Prüfungen, die den Klick noch ablehnen können.
         message = _interaction_message_or_none(interaction)
         # Block if fight already ended
         if self.player_hp <= 0 or self.bot_hp <= 0:
@@ -14055,20 +13750,71 @@ class MissionBattleView(BaseBattleView):
             return
         await _safe_defer_interaction(interaction)
 
-        effect_events: list[str] = []
-        forced_landing_attack = self.resolve_forced_landing_if_due(self.user_id, effect_events)
-        is_forced_landing = forced_landing_attack is not None
-
-        # Zug-Mitschrift wie im PvP: erst merken, geschrieben wird unten, wenn
-        # der Zug wirklich durchgeht.
-        if not is_forced_landing:
-            move_log.merke_lage(self, self.user_id, attack_index)
-
-        regen_heal = self.apply_regen_tick(self.user_id)
-        if regen_heal > 0:
-            self._append_effect_event(effect_events, f"Regeneration heilt {regen_heal} HP.")
-
         defender_id = 0
+        standard_idx = _standard_attack_index(self.attacks)
+        pending_landing = self.airborne_pending_landing.get(self.user_id)
+        is_forced_landing = bool(pending_landing)
+        is_reload_action = False
+        if is_forced_landing:
+            landing_data = _dict_str_any(pending_landing.get("attack"))
+            landing_slot = _maybe_int(landing_data.get("cooldown_attack_index"))
+            if landing_slot is not None and 0 <= landing_slot < 4 and landing_slot != int(attack_index):
+                await _safe_send_interaction_ephemeral(
+                    interaction,
+                    f"Diese Runde ist nur {str(landing_data.get('name') or 'Landungsschlag')} im ursprünglichen Slot verfügbar.",
+                )
+                return
+        else:
+            if not 0 <= attack_index < len(self.attacks):
+                await _safe_send_interaction_ephemeral(interaction, "Ungültiger Angriff!")
+                return
+            if self.is_attack_on_cooldown_user(attack_index):
+                await _safe_send_interaction_ephemeral(interaction, "Diese Attacke ist noch auf Cooldown!")
+                return
+            if self.special_lock_next_turn.get(self.user_id, 0) > 0 and attack_index != standard_idx:
+                standard_attack = self.attacks[standard_idx] if 0 <= standard_idx < len(self.attacks) else {"name": "Standardangriff"}
+                await _safe_send_interaction_ephemeral(
+                    interaction,
+                    f"Diese Runde ist nur der Standardangriff {str(standard_attack.get('name') or 'Standardangriff')} erlaubt.",
+                )
+                return
+            attack = self.attacks[attack_index]
+            is_reload_action = bool(attack.get("requires_reload") and self.is_reload_needed(self.user_id, attack_index))
+            missing_target = None if is_reload_action else self._missing_special_target(
+                actor_id=self.user_id, defender_id=defender_id, attack=attack, attack_index=attack_index
+            )
+            if missing_target and not await _require_optional_attack_confirmation(
+                self,
+                interaction,
+                player_id=self.user_id,
+                attack_index=attack_index,
+                attack_name=str(attack.get("name") or ""),
+                reason_text=missing_target,
+            ):
+                return
+
+        # Ab hier gilt der Zug.
+        effect_events: list[str] = []
+        if is_forced_landing:
+            attack = self.resolve_forced_landing_if_due(self.user_id, effect_events)
+        else:
+            # Zug-Mitschrift wie im PvP: erst merken, geschrieben wird unten, wenn
+            # der Zug wirklich durchgeht.
+            move_log.merke_lage(self, self.user_id, attack_index)
+        attack_name = str(attack.get("reload_name") or "Nachladen") if is_reload_action else attack["name"]
+        player_pattern_type = self._player_action_pattern_type(
+            attack,
+            attack_index=attack_index,
+            is_reload_action=is_reload_action,
+            is_forced_landing=is_forced_landing,
+        )
+        used_cd_ability = (
+            not is_reload_action
+            and not bool(attack.get("is_standard_attack"))
+            and int(attack.get("cooldown_turns", 0) or 0) > 0
+        )
+
+        self._regen_tick_with_event(self.user_id, effect_events)
         pre_burn_total, dot_tick_events = _apply_dot_ticks_for_applier(
             self.active_effects,
             target_id=defender_id,
@@ -14077,43 +13823,8 @@ class MissionBattleView(BaseBattleView):
         )
         for event_text in dot_tick_events:
             self._append_effect_event(effect_events, event_text)
-
-        # Hole Angriff
-        if attack_index >= len(self.attacks):
-            await _safe_send_interaction_ephemeral(interaction, "Ungültiger Angriff!")
-            return
-        standard_idx = _standard_attack_index(self.attacks)
-
-        # COOLDOWN prüfen (Spieler)
-        if (not is_forced_landing) and self.is_attack_on_cooldown_user(attack_index):
-            await _safe_send_interaction_ephemeral(interaction, "Diese Attacke ist noch auf Cooldown!")
-            return
-        if is_forced_landing:
-            landing_slot = _maybe_int(forced_landing_attack.get("cooldown_attack_index"))
-            if landing_slot is not None and 0 <= int(landing_slot) < 4 and int(landing_slot) != int(attack_index):
-                await _safe_send_interaction_ephemeral(
-                    interaction,
-                    f"Diese Runde ist nur {str(forced_landing_attack.get('name') or 'Landungsschlag')} im ursprünglichen Slot verfügbar.",
-                )
-                return
-        if (not is_forced_landing) and self.special_lock_next_turn.get(self.user_id, 0) > 0 and attack_index != standard_idx:
-            standard_attack = self.attacks[standard_idx] if 0 <= standard_idx < len(self.attacks) else {"name": "Standardangriff"}
-            await _safe_send_interaction_ephemeral(
-                interaction,
-                f"Diese Runde ist nur der Standardangriff {str(standard_attack.get('name') or 'Standardangriff')} erlaubt.",
-            )
-            return
-
-        if is_forced_landing:
-            attack = forced_landing_attack
-            damage = attack["damage"]
-            is_reload_action = False
-            attack_name = attack["name"]
-        else:
-            attack = self.attacks[attack_index]
-            damage = attack["damage"]
-            is_reload_action = bool(attack.get("requires_reload") and self.is_reload_needed(self.user_id, attack_index))
-            attack_name = str(attack.get("reload_name") or "Nachladen") if is_reload_action else attack["name"]
+        if not is_forced_landing and not is_reload_action:
+            attack = self._with_copied_special(effect_events, defender_id=defender_id, attack=attack)
         action_type = _attack_kind_label(
             attack,
             attacks=self.attacks,
@@ -14121,1699 +13832,429 @@ class MissionBattleView(BaseBattleView):
             is_reload_action=is_reload_action,
             is_forced_landing=is_forced_landing,
         )
-        player_pattern_type = self._player_action_pattern_type(
-            attack,
-            attack_index=attack_index,
-            is_reload_action=is_reload_action,
-            is_forced_landing=is_forced_landing,
-        )
         if not is_forced_landing:
             self._prepare_kingpin_information_for_player_action(effect_events, is_reload_action=is_reload_action)
             self._prepare_green_goblin_bomb_for_player_action(effect_events, is_reload_action=is_reload_action)
-        player_miss_reason: str | None = None
-        dmg_buff = 0
-        damage_max_bonus = self.damage_bonuses.get(attack_index + 1, 0)
-        if is_forced_landing:
-            damage_max_bonus = 0
 
-        attacker_hp = self._hp_for(self.user_id)
-        attacker_max_hp = self._max_hp_for(self.user_id)
-        defender_hp = self._hp_for(0)
-        defender_max_hp = self._max_hp_for(0)
-        conditional_self_pct = attack.get("bonus_if_self_hp_below_pct")
-        conditional_self_bonus = int(attack.get("bonus_damage_if_condition", 0) or 0)
-        if conditional_self_pct is not None and attacker_hp <= int(attacker_max_hp * float(conditional_self_pct)):
-            dmg_buff += conditional_self_bonus
-        conditional_enemy_triggered = False
-        conditional_enemy_pct = attack.get("conditional_enemy_hp_below_pct")
-        if conditional_enemy_pct is not None and defender_hp <= int(defender_max_hp * float(conditional_enemy_pct)):
-            conditional_enemy_triggered = True
-            damage_if_condition = attack.get("damage_if_condition")
-            damage = _coerce_damage_input(damage_if_condition, default=0)
-        permanent_boost = _permanent_damage_boost_amount(self.active_effects, self.user_id)
-        if permanent_boost > 0:
-            dmg_buff += permanent_boost
-            self._append_effect_event(effect_events, f"Dauerhafte Schadenssteigerung aktiv: +{permanent_boost} Schaden.")
-        if damage_max_bonus > 0:
-            damage = _apply_max_only_damage_bonus(damage, damage_max_bonus)
-        if attack.get("add_absorbed_damage"):
-            absorbed_bonus = int(self.absorbed_damage.get(self.user_id, 0) or 0)
-            dmg_buff += absorbed_bonus
-            self.absorbed_damage[self.user_id] = 0
-            base_min, base_max = _range_pair(damage)
-            base_text = str(base_min) if base_min == base_max else f"{base_min}-{base_max}"
-            self._append_effect_event(
-                effect_events,
-                f"Kinetische Entladung: Grundschaden {base_text}, durch Absorption +{absorbed_bonus}.",
-            )
-
-        effective_attack = dict(attack)
-        effective_attack["damage"] = damage
-        is_damaging_attack = _attack_has_direct_damage(effective_attack)
-        attack_multiplier = 1.0
-        applied_flat_bonus_now = 0
-        force_max_damage = False
-        if is_damaging_attack:
-            if self.pending_flat_bonus_uses.get(self.user_id, 0) > 0:
-                flat_bonus_now = int(self.pending_flat_bonus.get(self.user_id, 0))
-                dmg_buff += flat_bonus_now
-                applied_flat_bonus_now = max(0, flat_bonus_now)
-                self.pending_flat_bonus_uses[self.user_id] -= 1
-                if self.pending_flat_bonus_uses[self.user_id] <= 0:
-                    self.pending_flat_bonus[self.user_id] = 0
-                if flat_bonus_now > 0:
-                    self._append_effect_event(effect_events, f"Verstärkung aktiv: +{flat_bonus_now} Schaden auf diesen Angriff.")
-            restricted_bonus_now, restricted_bonus_effect = _consume_restricted_flat_damage_bonus(
-                self.active_effects,
-                self.user_id,
-                attack,
-                attack_index=attack_index,
-                standard_index=standard_idx,
-            )
-            if restricted_bonus_now > 0:
-                dmg_buff += restricted_bonus_now
-                applied_flat_bonus_now += max(0, restricted_bonus_now)
-                source = str((restricted_bonus_effect or {}).get("source") or "Verstärkung")
-                self._append_effect_event(effect_events, f"{source}: +{restricted_bonus_now} Schaden auf diesen Angriff.")
-            if self.pending_multiplier_uses.get(self.user_id, 0) > 0:
-                attack_multiplier = float(self.pending_multiplier.get(self.user_id, 1.0) or 1.0)
-                self.pending_multiplier_uses[self.user_id] -= 1
-                if self.pending_multiplier_uses[self.user_id] <= 0:
-                    self.pending_multiplier[self.user_id] = 1.0
-                multiplier_pct = int(round((attack_multiplier - 1.0) * 100))
-                if multiplier_pct > 0:
-                    self._append_effect_event(effect_events, f"Verstärkung aktiv: +{multiplier_pct}% Schaden auf diesen Angriff.")
-            if self.force_max_next.get(self.user_id, 0) > 0:
-                force_max_damage = True
-                self.force_max_next[self.user_id] -= 1
-
-        guaranteed_hit = bool(attack.get("guaranteed_hit_if_condition") and conditional_enemy_triggered)
-
-        # Confusion handling: 77% self-damage vs 23% normal
-        # Flammenwand auf dem Spieler (Mission): Standard -> abgebrochen (+15), Fähigkeit -> Caster heilt 12.
-        attack_interrupted = (not is_reload_action) and _consume_interrupt_effect(self, self.user_id, attack, effect_events)
-        hits_enemy = True
-        self_damage = 0
-        if is_reload_action:
-            actual_damage, is_critical = 0, False
-            hits_enemy = False
-            self.set_reload_needed(self.user_id, attack_index, False)
-        elif attack_interrupted:
-            actual_damage, is_critical = 0, False
-            hits_enemy = False
-        else:
-            min_damage = 0
-            max_damage = 0
-            defender_has_stealth = self.has_stealth(0)
-            guaranteed_hit = guaranteed_hit or self.consume_guaranteed_hit(self.user_id)
-            if guaranteed_hit:
-                self.blind_next_attack[self.user_id] = 0.0
-                self.consume_confusion_if_any(self.user_id)
-                self._append_effect_event(effect_events, "Dieser Angriff trifft garantiert.")
-            current_attack_profile = dict(attack)
-            current_attack_profile["damage"] = damage
-            _min_threshold_damage, max_dmg_threshold = _attack_total_damage_range(
-                current_attack_profile,
-                max_only_bonus=0,
-                flat_bonus=dmg_buff,
-            )
-            blind_chance = float(self.blind_next_attack.get(self.user_id, 0.0) or 0.0)
-            blind_miss = False
-            if blind_chance > 0:
-                self.blind_next_attack[self.user_id] = 0.0
-                blind_miss = random.random() < blind_chance
-            if blind_miss:
-                player_miss_reason = f"durch Blendung ({int(round(blind_chance * 100))}% Verfehlchance)"
-                actual_damage, is_critical = 0, False
-                hits_enemy = False
-                if self.confused_next_turn.get(self.user_id, False):
-                    try:
-                        self.active_effects[self.user_id] = [e for e in self.active_effects.get(self.user_id, []) if e.get('type') != 'confusion']
-                    except Exception:
-                        logging.exception("Unexpected error")
-                    self.confused_next_turn[self.user_id] = False
-            elif self.confused_next_turn.get(self.user_id, False):
-                if random.random() < 0.77:
-                    self_damage = random.randint(15, 20) if max_dmg_threshold <= 100 else random.randint(40, 60)
-                    self._apply_non_heal_damage_with_event(
-                        effect_events,
-                        self.user_id,
-                        self_damage,
-                        source="Verwirrung",
-                        self_damage=True,
-                    )
-                    player_miss_reason = "durch Verwirrung, stattdessen Selbsttreffer"
-                    actual_damage, is_critical = 0, False
-                    hits_enemy = False
-                else:
-                    actual_damage, is_critical, min_damage, max_damage = self.roll_attack_damage(
-                        attack,
-                        damage,
-                        dmg_buff,
-                        attack_multiplier,
-                        force_max_damage,
-                        guaranteed_hit,
-                    )
-                    self._append_multi_hit_roll_event(effect_events)
-                    if (
-                        defender_has_stealth
-                        and actual_damage > 0
-                        and not guaranteed_hit
-                        and not bool(attack.get("ignore_defense") or attack.get("ignore_shield") or attack.get("unblockable"))
-                    ):
-                        actual_damage = 0
-                        is_critical = False
-                        hits_enemy = False
-                        player_miss_reason = "durch Tarnung"
-                        self.consume_stealth(0)
-                # consume confusion + clear UI icon
-                try:
-                    self.active_effects[self.user_id] = [e for e in self.active_effects.get(self.user_id, []) if e.get('type') != 'confusion']
-                except Exception:
-                    logging.exception("Unexpected error")
-                self.confused_next_turn[self.user_id] = False
-            else:
-                actual_damage, is_critical, min_damage, max_damage = self.roll_attack_damage(
-                    attack,
-                    damage,
-                    dmg_buff,
-                    attack_multiplier,
-                    force_max_damage,
-                    guaranteed_hit,
-                )
-                self._append_multi_hit_roll_event(effect_events)
-                if (
-                    defender_has_stealth
-                    and actual_damage > 0
-                    and not guaranteed_hit
-                    and not bool(attack.get("ignore_defense") or attack.get("ignore_shield") or attack.get("unblockable"))
-                ):
-                    actual_damage = 0
-                    is_critical = False
-                    hits_enemy = False
-                    player_miss_reason = "durch Tarnung"
-                    self.consume_stealth(0)
-
-            if hits_enemy and actual_damage > 0:
-                before_any_override = int(actual_damage)
-                actual_damage, any_override_effect = _consume_next_attack_damage_override(
-                    self.active_effects,
-                    self.user_id,
-                    actual_damage,
-                )
-                if any_override_effect is not None and actual_damage != before_any_override:
-                    source = str(any_override_effect.get("source") or "Effekt")
-                    self._append_effect_event(effect_events, f"{source}: Angriffsschaden {before_any_override} -> {actual_damage}.")
-                before_override = int(actual_damage)
-                actual_damage, override_effect = _consume_next_standard_damage_override(
-                    self.active_effects,
-                    self.user_id,
-                    attack_index=attack_index,
-                    standard_index=standard_idx,
-                    current_damage=actual_damage,
-                )
-                if override_effect is not None and actual_damage != before_override:
-                    source = str(override_effect.get("source") or "Effekt")
-                    self._append_effect_event(effect_events, f"{source}: Standardangriff {before_override} -> {actual_damage} Schaden.")
-                before_capped = int(actual_damage)
-                actual_damage, capped_bonus, capped_effect = _consume_capped_damage_multiplier(self.active_effects, self.user_id, actual_damage)
-                if capped_effect is not None and capped_bonus > 0:
-                    source = str(capped_effect.get("source") or "Geheimakte")
-                    self._append_effect_event(effect_events, f"{source}: Schaden {before_capped} -> {actual_damage} (+{capped_bonus}, max. +{_effect_amount_label(capped_effect.get('max_bonus', 0))}).")
-                boost_text = _boosted_damage_effect_text(actual_damage, attack_multiplier, applied_flat_bonus_now)
-                if boost_text:
-                    self._append_effect_event(effect_events, boost_text)
-                defender_hp_before = self._hp_for(0)
-                reduced_damage, overflow_self_damage, outgoing_modifier = self._apply_outgoing_attack_modifiers_with_details(
-                    self.user_id,
-                    actual_damage,
-                )
-                if reduced_damage != actual_damage:
-                    modifier_source = str((outgoing_modifier or {}).get("source") or "").strip()
-                    self._append_effect_event(
-                        effect_events,
-                        _outgoing_reduction_effect_text(
-                            int(actual_damage),
-                            int(reduced_damage),
-                            source=modifier_source or None,
-                        ),
-                    )
-                    actual_damage = reduced_damage
-                if overflow_self_damage > 0:
-                    modifier_source = str((outgoing_modifier or {}).get("source") or "").strip()
-                    self._apply_non_heal_damage_with_event(
-                        effect_events,
-                        self.user_id,
-                        overflow_self_damage,
-                        source=_overflow_recoil_source(modifier_source or None),
-                        self_damage=True,
-                    )
-                if actual_damage <= 0:
-                    is_critical = False
-
-                bypass_all_defense = bool(attack.get("ignore_defense") or attack.get("ignore_shield") or attack.get("unblockable"))
-                before_incoming_multiplier = int(actual_damage)
-                actual_damage, incoming_multiplier_effect = _consume_incoming_damage_multiplier(
-                    self.active_effects,
-                    0,
-                    actual_damage,
-                )
-                if incoming_multiplier_effect is not None and actual_damage != before_incoming_multiplier:
-                    source = str(incoming_multiplier_effect.get("source") or "Effekt")
-                    self._append_effect_event(effect_events, f"{source}: Eingehender Schaden {before_incoming_multiplier} -> {actual_damage}.")
-                incoming_raw_damage = int(actual_damage)
-                absorbed_before = int(self.absorbed_damage.get(0, 0) or 0)
-                final_damage, reflected_damage, dodged, counter_damage, incoming_modifier = self._resolve_incoming_modifiers_with_details(
-                    0,
-                    actual_damage,
-                    ignore_evade=(guaranteed_hit and not self.has_airborne(0)),
-                    ignore_all_defense=bypass_all_defense,
-                    incoming_min_damage=min_damage,
-                )
-                absorbed_after = int(self.absorbed_damage.get(0, 0) or 0)
-                self._append_incoming_resolution_events(
-                    effect_events,
-                    defender_name=self.bot_card["name"],
-                    raw_damage=incoming_raw_damage,
-                    final_damage=int(final_damage),
-                    reflected_damage=int(reflected_damage),
-                    dodged=bool(dodged),
-                    counter_damage=int(counter_damage),
-                    modifier_details=incoming_modifier,
-                    absorbed_before=absorbed_before,
-                    absorbed_after=absorbed_after,
-                )
-                if dodged:
-                    readable_source = _readable_effect_source((incoming_modifier or {}).get("source"))
-                    player_miss_reason = f"durch {readable_source}" if readable_source else "durch Ausweichen"
-                    actual_damage = 0
-                    hits_enemy = False
-                    is_critical = False
-                else:
-                    actual_damage = max(0, int(final_damage))
-                    actual_damage = self._consume_kingpin_information(effect_events, actual_damage)
-                    shield_break_counter = 0
-                    if actual_damage > 0 and not bypass_all_defense:
-                        actual_damage, shield_break_counter = _consume_shield_damage_logged(
-                            self,
-                            0,
-                            actual_damage,
-                            effect_events,
-                        )
-                        if shield_break_counter > 0:
-                            self._append_effect_event(effect_events, f"Schild zerbricht und verursacht {shield_break_counter} Rückschaden.")
-                    if actual_damage > 0:
-                        self._apply_non_heal_damage(0, actual_damage)
-                    else:
-                        is_critical = False
-                    if shield_break_counter > 0:
-                        self._apply_non_heal_damage_with_event(
-                            effect_events,
-                            self.user_id,
-                            shield_break_counter,
-                            source="Schildbruch",
-                            self_damage=False,
-                        )
-                if reflected_damage > 0:
-                    self._apply_non_heal_damage_with_event(
-                        effect_events,
-                        self.user_id,
-                        reflected_damage,
-                        source="Reflexions-Rückschaden",
-                        self_damage=False,
-                    )
-                if counter_damage > 0:
-                    self._apply_non_heal_damage_with_event(
-                        effect_events,
-                        self.user_id,
-                        counter_damage,
-                        source="Konter-Rückschaden",
-                        self_damage=False,
-                    )
-                self._guard_non_heal_damage_result(0, defender_hp_before, "mission_player_attack")
-                hit_heal, heal_effect = _consume_attack_heal(self.active_effects, self.user_id)
-                if hit_heal > 0:
-                    healed_now = self.heal_player(self.user_id, hit_heal)
-                    if healed_now > 0:
-                        self._append_effect_event(effect_events, f"{str((heal_effect or {}).get('source') or 'Trefferheilung')}: Treffer heilt {healed_now} HP.")
-                self._apply_on_hit_passives(effect_events, damage_dealt=int(actual_damage or 0))
-            if not hits_enemy or int(actual_damage or 0) <= 0:
-                is_critical = False
-
-        self_damage_value = _resolve_self_damage_value(attack.get("self_damage", 0))
-        if self_damage_value > 0:
-            self._apply_non_heal_damage_with_event(
-                effect_events,
-                self.user_id,
-                self_damage_value,
-                source=f"{attack_name} / Rückstoß",
-                self_damage=True,
-            )
-
-        trap_self_damage = _consume_attack_self_damage_effect(
-            self.active_effects,
-            self.user_id,
-            special_attack=bool(not attack.get("is_standard_attack")),
+        outcome = self._resolve_attack_hit(
+            effect_events,
+            actor_id=self.user_id,
+            defender_id=defender_id,
+            attack=attack,
+            attack_index=attack_index,
+            standard_index=standard_idx,
+            attack_name=str(attack_name),
+            context="mission_player_attack",
+            max_only_bonus=0 if is_forced_landing else self.damage_bonuses.get(attack_index + 1, 0),
+            is_reload_action=is_reload_action,
+            is_forced_landing=is_forced_landing,
         )
-        if trap_self_damage > 0:
-            self._apply_non_heal_damage_with_event(
-                effect_events,
-                self.user_id,
-                trap_self_damage,
-                source="Vorbereiteter Gegeneffekt",
-                self_damage=True,
-            )
-
-        heal_data = attack.get("heal")
-        if heal_data is not None:
-            heal_chance = float(attack.get("heal_chance", 1.0) or 1.0)
-            if random.random() <= heal_chance:
-                heal_amount = _random_int_from_range(heal_data)
-                # Req. 20.4 (Agatha „Darkhold-Fluch"): die nächste heilende Spielerfähigkeit
-                # heilt 0 HP; der Effekt läuft mit dieser Auflösung ab.
-                if heal_amount > 0 and bool(self.mission_data.get("player_heal_negation_pending")):
-                    self.mission_data["player_heal_negation_pending"] = False
-                    heal_amount = 0
-                    self._append_effect_event(effect_events, "Darkhold-Fluch: Heilung wird negiert (0 HP).")
-                healed_now = self.heal_player(self.user_id, heal_amount)
-                if healed_now > 0:
-                    self._append_effect_event(effect_events, f"Heilung: +{healed_now} HP.")
-
-        # System-Optimierung u.ä.: bedingte Selbstheilung unter X% HP (Mission, Spieler).
-        _apply_conditional_self_heal(self, self.user_id, attack, effect_events)
-
-        lifesteal_ratio = float(attack.get("lifesteal_ratio", 0.0) or 0.0)
-        if lifesteal_ratio > 0 and hits_enemy and actual_damage > 0:
-            lifesteal_heal = self.heal_player(self.user_id, int(round(actual_damage * lifesteal_ratio)))
-            if lifesteal_heal > 0:
-                self._append_effect_event(effect_events, f"Lebensraub: +{lifesteal_heal} HP.")
-
-        self.player_hp = max(0, self.player_hp)
-        self.bot_hp = max(0, self.bot_hp)
         if bool(self.mission_data.get("kingpin_information_pending", False)):
-            actual_damage = self._consume_kingpin_information(effect_events, int(actual_damage or 0))
+            outcome.damage = self._consume_kingpin_information(effect_events, outcome.damage)
         self._apply_agatha_action_pattern(effect_events, player_pattern_type)
         self._apply_modok_neural_feedback(effect_events, attack, is_reload_action=is_reload_action)
-        self._resolve_green_goblin_bomb_after_player_attack(effect_events, damage_dealt=int(actual_damage or 0))
-        self._last_player_damage_dealt = int(actual_damage or 0)
-        self.mission_data["last_player_damage_dealt"] = int(self._last_player_damage_dealt)
+        self._resolve_green_goblin_bomb_after_player_attack(effect_events, damage_dealt=outcome.damage)
+        self._last_player_damage_dealt = outcome.damage
+        self.mission_data["last_player_damage_dealt"] = outcome.damage
         # Req. 17.7: merken, ob der Spieler in dieser Runde eine Cooldown-Fähigkeit
         # (Nicht-Standardangriff mit cooldown_turns > 0) eingesetzt hat.
         if not is_reload_action:
-            used_cd_ability = (
-                isinstance(attack, dict)
-                and not bool(attack.get("is_standard_attack"))
-                and int(attack.get("cooldown_turns", 0) or 0) > 0
-            )
-            self.mission_data["player_used_cd_last_round"] = bool(used_cd_ability)
+            self.mission_data["player_used_cd_last_round"] = used_cd_ability
         self._mark_maestro_execute_if_needed(effect_events)
         self._sync_maestro_execute_for_current_hp(effect_events)
 
         self.round_counter += 1
-
+        confusion_applied = False
+        burning_duration_for_dynamic_cooldown: int | None = None
         if not is_reload_action:
             self.activate_delayed_defense_after_attack(
                 self.user_id,
                 effect_events,
-                attack_landed=bool(hits_enemy and int(actual_damage or 0) > 0),
+                attack_landed=bool(outcome.hits and outcome.damage > 0),
             )
-
-        # Apply new effects from player's attack
-        confusion_applied = False
-        effects = attack.get("effects", [])
-        burning_duration_for_dynamic_cooldown: int | None = None
-        for effect in effects:
-            chance = 0.7 if effect.get('type') == 'confusion' else effect.get('chance', 1.0)
-            if random.random() >= chance:
-                continue
-            target = effect.get("target", "enemy")
-            target_id = self.user_id if target == "self" else 0
-            eff_type = effect.get("type")
-            if target != "self" and not hits_enemy and eff_type not in {"stun"}:
-                continue
-            if _apply_word_runtime_effect(self, effect_events, eff_type=str(eff_type), target_id=target_id, attack_name=attack_name):
-                continue
-            if eff_type == "stealth":
-                self.grant_stealth(target_id)
-                self._append_effect_event(effect_events, "Schutz aktiv: Der nächste gegnerische Angriff wird geblockt.")
-            elif _is_dot_effect_type(eff_type):
-                duration, burn_damage = _append_dot_effect(
-                    self.active_effects,
-                    target_id=target_id,
-                    attacker_id=self.user_id,
-                    effect_type=eff_type,
-                    duration=effect.get("duration"),
-                    damage=effect.get("damage"),
-                )
-                if attack.get("cooldown_from_burning_plus") is not None:
-                    prev_duration = burning_duration_for_dynamic_cooldown or 0
-                    burning_duration_for_dynamic_cooldown = max(prev_duration, duration)
-                self._append_effect_event(effect_events, f"{_dot_label(eff_type)} aktiv: {burn_damage} Schaden für {duration} Runden.")
-            elif eff_type == 'confusion':
-                self.set_confusion(target_id, self.user_id)
-                confusion_applied = True
-                self._append_effect_event(effect_events, "Verwirrung wurde angewendet.")
-            elif eff_type == "stun":
-                self.stunned_next_turn[target_id] = True
-                self._append_effect_event(effect_events, "Betäubung: Der Gegner setzt den nächsten Zug aus.")
-            elif eff_type == "damage_boost":
-                amount = _effect_amount(effect, "amount", 0)
-                uses = int(effect.get("uses", 1) or 1)
-                _queue_flat_damage_boost(
-                    self,
-                    effect_events,
-                    target_id=target_id,
-                    applier_id=self.user_id,
-                    attack_name=str(attack_name),
-                    amount=amount,
-                    uses=uses,
-                    effect=effect,
-                )
-            elif eff_type == "attack_heal":
-                uses = int(effect.get("uses", 1) or 1)
-                _append_active_effect(self.active_effects, target_id, "attack_heal", self.user_id, amount=effect.get("amount", 0), uses=uses, source=attack_name)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Trefferheilung aktiv: +{_effect_amount_label(effect.get('amount', 0))} HP für {uses} eigene Treffer."))
-            elif eff_type == "damage_multiplier":
-                mult = float(effect.get("multiplier", 1.0) or 1.0)
-                uses = int(effect.get("uses", 1) or 1)
-                self.pending_multiplier[target_id] = max(self.pending_multiplier.get(target_id, 1.0), mult)
-                self.pending_multiplier_uses[target_id] = max(self.pending_multiplier_uses.get(target_id, 0), uses)
-                pct = int(round((mult - 1.0) * 100))
-                if pct > 0:
-                    self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Nächster Angriff macht +{pct}% Schaden."))
-            elif eff_type == "capped_damage_multiplier":
-                _append_active_effect(
-                    self.active_effects,
-                    target_id,
-                    "capped_damage_multiplier",
-                    self.user_id,
-                    multiplier=max(1.0, float(effect.get("multiplier", 1.0) or 1.0)),
-                    max_bonus=effect.get("max_bonus", 0),
-                    uses=max(1, int(effect.get("uses", 1) or 1)),
-                    source=attack_name,
-                )
-            elif eff_type == "next_standard_damage_override":
-                _append_active_effect(
-                    self.active_effects,
-                    target_id,
-                    "next_standard_damage_override",
-                    self.user_id,
-                    turns=max(1, int(effect.get("turns", 1) or 1)),
-                    damage=effect.get("damage", 0),
-                    source=attack_name,
-                )
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Nächster Standardangriff wird auf {_effect_amount_label(effect.get('damage', 0))} Schaden gesetzt."))
-            elif eff_type == "force_max":
-                uses = int(effect.get("uses", 1) or 1)
-                self.force_max_next[target_id] = max(self.force_max_next.get(target_id, 0), uses)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Nächster Angriff verursacht Maximalschaden."))
-            elif eff_type == "guaranteed_hit":
-                uses = int(effect.get("uses", 1) or 1)
-                self.guaranteed_hit_next[target_id] = max(self.guaranteed_hit_next.get(target_id, 0), uses)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Nächster Angriff trifft garantiert."))
-            elif eff_type == "damage_reduction":
-                percent = float(effect.get("percent", 0.0) or 0.0)
-                turns = int(effect.get("turns", 1) or 1)
-                self.queue_incoming_modifier(target_id, percent=percent, turns=turns, source=attack_name)
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(attack_name, f"Eingehender Schaden reduziert um {int(round(percent * 100))}% ({turns} Runde(n))."),
-                )
-            elif eff_type == "damage_reduction_sequence":
-                sequence = effect.get("sequence", [])
-                if isinstance(sequence, list):
-                    for pct in sequence:
-                        self.queue_incoming_modifier(target_id, percent=float(pct or 0.0), turns=1, source=attack_name)
-                    if sequence:
-                        seq_text = " -> ".join(f"{int(round(float(p) * 100))}%" for p in sequence)
-                        self._append_effect_event(effect_events, _effect_source_text(attack_name, f"Block-Sequenz vorbereitet: {seq_text}."))
-            elif eff_type == "damage_reduction_flat":
-                amount = _effect_amount(effect, "amount", 0)
-                turns = int(effect.get("turns", 1) or 1)
-                self.queue_incoming_modifier(target_id, flat=amount, turns=turns, source=attack_name)
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(attack_name, f"Eingehender Schaden reduziert um {amount} ({turns} Runde(n))."),
-                )
-            elif eff_type == "enemy_next_attack_reduction_percent":
-                percent = float(effect.get("percent", 0.0) or 0.0)
-                turns = int(effect.get("turns", 1) or 1)
-                self.queue_outgoing_attack_modifier(target_id, percent=percent, turns=turns, source=attack_name)
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(attack_name, f"Nächster gegnerischer Angriff: -{int(round(percent * 100))}% Schaden."),
-                )
-            elif eff_type == "enemy_next_attack_reduction_flat":
-                amount = _effect_amount(effect, "amount", 0)
-                turns = int(effect.get("turns", 1) or 1)
-                self.queue_outgoing_attack_modifier(target_id, flat=amount, turns=turns, source=attack_name)
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(attack_name, f"Nächster gegnerischer Angriff: -{amount} Schaden (mit Überlauf-Rückstoß)."),
-                )
-            elif eff_type == "reflect":
-                reduce_percent = float(effect.get("reduce_percent", 0.0) or 0.0)
-                reflect_ratio = float(effect.get("reflect_ratio", 0.0) or 0.0)
-                reflect_flat = effect.get("flat", 0)
-                self.queue_incoming_modifier(
-                    target_id,
-                    percent=reduce_percent,
-                    reflect=reflect_ratio,
-                    flat=0,
-                    turns=1,
-                    source=attack_name,
-                )
-                if self.incoming_modifiers.get(target_id):
-                    self.incoming_modifiers[target_id][-1]["reflect_flat"] = reflect_flat
-                reduce_pct = int(round(max(0.0, reduce_percent) * 100))
-                reflect_pct = int(round(max(0.0, reflect_ratio) * 100))
-                flat_text = f" und {_effect_amount_label(reflect_flat)} fixer Rückschaden ausgelöst werden" if _range_pair(reflect_flat)[1] > 0 else ""
-                self._append_effect_event(
-                    effect_events,
-                    _effect_source_text(
-                        attack_name,
-                        f"Reflexion aktiv: Nächster eingehender Angriff wird um {reduce_pct}% reduziert, {reflect_pct}% des verhinderten Schadens werden zurückgeworfen{flat_text}.",
-                    ),
-                )
-            elif eff_type == "absorb_store":
-                percent = float(effect.get("percent", 0.0) or 0.0)
-                max_store = effect.get("max_store")
-                self.queue_incoming_modifier(
-                    target_id,
-                    percent=percent,
-                    store_ratio=1.0,
-                    max_store=(int(max_store) if max_store is not None else None),
-                    turns=1,
-                    source=attack_name,
-                )
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Absorption aktiv: Verhinderter Schaden wird gespeichert."))
-            elif eff_type == "cap_damage":
-                cap_setting = effect.get("max_damage", 0)
-                if str(cap_setting).strip().lower() == "attack_min":
-                    self.queue_incoming_modifier(target_id, cap="attack_min", turns=1, source=attack_name)
-                    self._append_effect_event(
-                        effect_events,
-                        _effect_source_text(attack_name, "Schadenslimit aktiv: Nächster Treffer wird auf dessen Mindestschaden begrenzt."),
-                    )
-                else:
-                    max_damage = cap_setting
-                    self.queue_incoming_modifier(target_id, cap=max_damage, turns=1, source=attack_name)
-                    self._append_effect_event(
-                        effect_events,
-                        _effect_source_text(attack_name, f"Schadenslimit aktiv: Maximal {_effect_amount_label(max_damage)} Schaden beim nächsten Treffer."),
-                    )
-            elif eff_type == "evade":
-                counter = effect.get("counter", 0)
-                self.queue_incoming_modifier(target_id, evade=True, counter=counter, turns=1, source=attack_name)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Ausweichen aktiv: Der nächste gegnerische Angriff verfehlt."))
-            elif eff_type == "special_lock":
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                # +1 bei Selbst-Sperre gleicht den End-of-Turn-Decrement im selben Zug aus.
-                lock_turns = turns + 1 if target == "self" else turns
-                self.special_lock_next_turn[target_id] = max(self.special_lock_next_turn.get(target_id, 0), lock_turns)
-                self._append_effect_event(effect_events, f"{self._card_name_for(target_id)}: Spezialfähigkeiten für {turns} Runde(n) gesperrt.")
-            elif eff_type in {"enemy_attack_self_damage", "enemy_special_self_damage", "enemy_next_special_self_damage"}:
-                turns = max(1, int(effect.get("turns", 1) or 1))
-                amount = max(0, _effect_amount(effect, "amount", 0))
-                _append_active_effect(self.active_effects, target_id, str(eff_type), self.user_id, turns=turns, amount=amount, source=attack_name)
-                self._append_effect_event(effect_events, f"Vorbereiteter Gegeneffekt: {amount} Selbstschaden beim passenden Angriff.")
-            elif eff_type == "blind":
-                miss_chance = float(effect.get("miss_chance", 0.5) or 0.5)
-                self.blind_next_attack[target_id] = max(self.blind_next_attack.get(target_id, 0.0), miss_chance)
-                self._append_effect_event(effect_events, f"Blendung aktiv: {int(round(miss_chance * 100))}% Verfehlchance beim nächsten Angriff.")
-            elif eff_type == "regen":
-                turns = int(effect.get("turns", 1) or 1)
-                heal = effect.get("heal", 0)
-                self.active_effects[target_id].append({"type": "regen", "duration": turns, "heal": heal, "applier": self.user_id})
-                self._append_effect_event(effect_events, f"Regeneration aktiviert: Heilt sich in den nächsten {turns} Runden jeweils um {heal} HP.")
-            elif eff_type == "heal":
-                heal_data_effect = effect.get("amount", 0)
-                heal_amount = _random_int_from_range(heal_data_effect)
-                healed_effect = self.heal_player(target_id, heal_amount)
-                if healed_effect > 0:
-                    self._append_effect_event(effect_events, f"Heileffekt: +{healed_effect} HP.")
-            elif eff_type == "mix_heal_or_max":
-                _apply_mix_heal_or_max_effect(self, target_id, effect, effect_events)
-            elif eff_type == "delayed_defense_after_next_attack":
-                defense_mode = str(effect.get("defense", "")).strip().lower()
-                counter = effect.get("counter", 0)
-                self.queue_delayed_defense(target_id, defense_mode, counter=counter, source=attack_name)
-                self._append_effect_event(effect_events, _effect_source_text(attack_name, "Schutz vorbereitet: Wird nach dem nächsten eigenen Angriff aktiv."))
-            elif eff_type == "shield":
-                shield_hp = max(1, _effect_amount(effect, "hp", 1))
-                existing_shield = _shield_entry(self.active_effects, target_id)
-                if existing_shield is not None:
-                    _remove_active_effect(self.active_effects, target_id, existing_shield)
-                shield_fields: dict[str, object] = {"hp": shield_hp, "source": attack_name}
-                if effect.get("break_counter") is not None:
-                    shield_fields["break_counter"] = int(effect.get("break_counter", 0) or 0)
-                if effect.get("stun_immunity") is not None:
-                    shield_fields["stun_immunity"] = bool(effect.get("stun_immunity"))
-                if effect.get("max_hits") is not None:
-                    shield_fields["max_hits"] = int(effect.get("max_hits", 0) or 0)
-                _append_active_effect(self.active_effects, target_id, "shield", self.user_id, **shield_fields)
-                self._append_effect_event(effect_events, f"Schild aktiv: {shield_hp} absorbierbarer Schaden.")
-            elif eff_type == "airborne_two_phase":
-                self.start_airborne_two_phase(
-                    target_id,
-                    effect.get("landing_damage", [20, 40]),
-                    effect_events,
-                    landing_attack=(effect.get("landing_attack") if isinstance(effect.get("landing_attack"), dict) else None),
-                    source_attack_index=attack_index if not is_forced_landing else None,
-                    cooldown_turns=int(attack.get("cooldown_turns", 0) or 0),
-                )
-
+            confusion_applied, burning_duration_for_dynamic_cooldown = self._apply_attack_effects(
+                effect_events,
+                actor_id=self.user_id,
+                defender_id=defender_id,
+                attack=attack,
+                attack_index=attack_index,
+                attack_name=str(attack_name),
+                outcome=outcome,
+                is_forced_landing=is_forced_landing,
+            )
+        _record_last_special_attack(
+            self.last_special_attack,
+            actor_id=self.user_id,
+            attack_index=attack_index,
+            attacks=self.attacks,
+            attack=attack,
+            card_name=str(self.player_card.get("name") or ""),
+            attack_name=str(attack_name),
+            is_reload_action=is_reload_action,
+            is_forced_landing=is_forced_landing,
+        )
+        # In Missionen soll die stärkste Attacke im nächsten eigenen Zug gesperrt sein.
+        # Darum keine sofortige Reduktion hier – die passiert nach dem Gegnerzug.
+        self._finish_action(
+            effect_events,
+            actor_id=self.user_id,
+            attack=attack,
+            attack_index=attack_index,
+            outcome=outcome,
+            is_reload_action=is_reload_action,
+            is_forced_landing=is_forced_landing,
+            burning_duration=burning_duration_for_dynamic_cooldown,
+        )
         _prepend_action_context_events(
             effect_events,
             action_type=action_type,
-            actual_damage=int(actual_damage or 0),
-            miss_reason=player_miss_reason,
+            actual_damage=outcome.damage,
+            miss_reason=outcome.miss_reason,
             heal_amount=_extract_heal_amount_from_events(effect_events),
             is_reload_action=is_reload_action,
         )
-
-        # Update Kampf-Log (inkl. vorab angewandter Verbrennung im selben Eintrag)
-        if self.battle_log_message:
-            log_embed = self.battle_log_message.embeds[0] if self.battle_log_message.embeds else create_battle_log_embed()
-            log_embed = update_battle_log(
-                log_embed,
-                self.player_card["name"],
-                self.bot_card["name"],
-                attack_name,
-                actual_damage,
-                is_critical,
-                interaction.user,
-                "Bot",
-                self.round_counter,
-                self.bot_hp,
-                attacker_remaining_hp=self.player_hp,
-                pre_effect_damage=pre_burn_total,
-                confusion_applied=confusion_applied,
-                self_hit_damage=(self_damage if not hits_enemy and 'self_damage' in locals() else 0),
-                attacker_status_icons=self._status_icons(self.user_id),
-                defender_status_icons=self._status_icons(0),
-                effect_events=effect_events,
-            )
-            await self._safe_edit_battle_log(log_embed)
-        await self._log_mission_attack_event(
-            attacker_user_id=self.user_id,
-            defender_user_id=0,
-            attacker_name=self.player_card["name"],
-            attack_name=attack_name,
-            actual_damage=int(actual_damage or 0),
-            is_critical=bool(is_critical),
-            round_number=int(self.round_counter),
-            defender_remaining_hp=int(self.bot_hp),
-            attacker_remaining_hp=int(self.player_hp),
-            pre_effect_damage=int(pre_burn_total or 0),
-            self_hit_damage=int(self_damage if not hits_enemy and 'self_damage' in locals() else 0),
-            effect_events=effect_events,
+        await self._log_mission_action(
+            effect_events,
+            actor_id=self.user_id,
+            attack_name=str(attack_name),
+            outcome=outcome,
+            pre_effect_damage=pre_burn_total,
+            confusion_applied=confusion_applied,
+            player=interaction.user,
         )
-        if self.airborne_pending_landing.get(0):
-            self._consume_airborne_evade_marker(0)
-
-        if (not is_forced_landing) and (not is_reload_action) and attack.get("requires_reload"):
-            self.set_reload_needed(self.user_id, attack_index, True)
-
-        if self.special_lock_next_turn.get(self.user_id, 0) > 0:
-            self.special_lock_next_turn[self.user_id] = max(0, self.special_lock_next_turn.get(self.user_id, 0) - 1)
-
-        # Starte Cooldown (kartenspezifisch oder für starke Attacken) für den nächsten Zug.
-        # In Missionen soll die stärkste Attacke im nächsten eigenen Zug gesperrt sein.
-        # Darum KEINE sofortige Reduktion hier – die Reduktion passiert nach dem Bot-Zug.
-        if not is_forced_landing:
-            dynamic_cooldown_turns = _resolve_dynamic_cooldown_from_burning(
-                attack,
-                burning_duration_for_dynamic_cooldown,
-            )
-            custom_cooldown_turns = _resolve_final_damage_cooldown_turns(attack, actual_damage)
-            starts_after_landing = _starts_cooldown_after_landing(attack)
-            if dynamic_cooldown_turns > 0:
-                current_cd = self.user_attack_cooldowns.get(attack_index, 0)
-                self.user_attack_cooldowns[attack_index] = max(current_cd, dynamic_cooldown_turns)
-                bonus_for_dynamic_cd = max(0, int(attack.get("cooldown_from_burning_plus", 0) or 0))
-                self._append_effect_event(
-                    effect_events,
-                    f"Gammastrahl-Abklingzeit: {dynamic_cooldown_turns} (Effektdauer {burning_duration_for_dynamic_cooldown} + {bonus_for_dynamic_cd}).",
-                )
-            elif (not starts_after_landing) and custom_cooldown_turns > 0:
-                current_cd = self.user_attack_cooldowns.get(attack_index, 0)
-                self.user_attack_cooldowns[attack_index] = max(current_cd, custom_cooldown_turns)
-            elif self.mission_is_strong_attack(damage, dmg_buff):
-                self.start_attack_cooldown_user(attack_index, 2)
-        else:
-            landing_cd_index = forced_landing_attack.get("cooldown_attack_index")
-            landing_cd_turns = int(forced_landing_attack.get("cooldown_turns", 0) or 0)
-            if isinstance(landing_cd_index, int) and landing_cd_index >= 0 and landing_cd_turns > 0:
-                current_cd = self.user_attack_cooldowns.get(landing_cd_index, 0)
-                self.user_attack_cooldowns[landing_cd_index] = max(current_cd, landing_cd_turns)
+        if self.airborne_pending_landing.get(defender_id):
+            self._consume_airborne_evade_marker(defender_id)
 
         # Der Zug ist durch - vor der Kampfende-Pruefung, damit auch der
         # entscheidende letzte Zug mitkommt.
         await move_log.schreibe_gemerkten_zug(self)
-        if self.bot_hp <= 0 or self.player_hp <= 0:
-            await move_log.setze_ausgang(self.session_id,
-                                         self.user_id if self.bot_hp <= 0 else 0)
-
-        # Prüfen ob Kampf vorbei nach Spieler-Angriff
-        if self.bot_hp <= 0:
-            self.result = True
-            self.stop()
-            await self._complete_wave(
-                interaction,
-                message,
-                won=True,
-                detail_text=f"🏆 **Welle {self.wave_num} gewonnen!** Du hast **{self.bot_card['name']}** besiegt!",
-            )
-            return
-        if self.player_hp <= 0:
-            self.result = False
-            self.stop()
-            await self._complete_wave(
-                interaction,
-                message,
-                won=False,
-                detail_text=f"❌ **Welle {self.wave_num} verloren!** Du hast dich selbst besiegt.",
-            )
+        if await self._finish_wave_if_over(interaction, message, attacker_id=self.user_id):
             return
 
         # Zugende des Spielers: turn-basierte Effekte des Spielers verfallen lassen
         # (spiegelt das PvP-Verhalten; ohne dies liefen 1-Runden-Effekte in Missionen ewig weiter).
         _consume_turn_end_decay_effects(self.active_effects, self.user_id)
+        await self._run_enemy_turns(interaction, message)
 
-        # Bot-Zug: kurz große Gegnerkarte, dann Ablauf
+    async def _log_mission_action(
+        self,
+        effect_events: list[str],
+        *,
+        actor_id: int,
+        attack_name: str,
+        outcome: AttackOutcome,
+        pre_effect_damage: int,
+        confusion_applied: bool,
+        player: object,
+    ) -> None:
+        """Schreibt eine Aktion ins Kampf-Log im Thread und in die Statistik."""
+        by_player = actor_id == self.user_id
+        target_id = 0 if by_player else self.user_id
+        actor_name = self.player_card["name"] if by_player else self.bot_card["name"]
+        if self.battle_log_message:
+            log_embed = self.battle_log_message.embeds[0] if self.battle_log_message.embeds else create_battle_log_embed()
+            log_embed = update_battle_log(
+                log_embed,
+                actor_name,
+                self.bot_card["name"] if by_player else self.player_card["name"],
+                attack_name,
+                outcome.damage,
+                outcome.is_critical,
+                player if by_player else "Bot",
+                "Bot" if by_player else player,
+                self.round_counter,
+                self._hp_for(target_id),
+                attacker_remaining_hp=self._hp_for(actor_id),
+                pre_effect_damage=pre_effect_damage,
+                confusion_applied=confusion_applied,
+                self_hit_damage=outcome.confusion_self_damage,
+                attacker_status_icons=self._status_icons(actor_id),
+                defender_status_icons=self._status_icons(target_id),
+                effect_events=effect_events,
+            )
+            self._update_battle_log_message(log_embed)
+        await self._log_mission_attack_event(
+            attacker_user_id=actor_id,
+            defender_user_id=target_id,
+            attacker_name=actor_name,
+            attack_name=attack_name,
+            actual_damage=outcome.damage,
+            is_critical=bool(outcome.is_critical),
+            round_number=int(self.round_counter),
+            defender_remaining_hp=self._hp_for(target_id),
+            attacker_remaining_hp=self._hp_for(actor_id),
+            pre_effect_damage=int(pre_effect_damage or 0),
+            self_hit_damage=outcome.confusion_self_damage,
+            effect_events=effect_events,
+        )
+
+    async def _finish_wave_if_over(
+        self, interaction: discord.Interaction, message: discord.Message | None, *, attacker_id: int
+    ) -> bool:
+        """Schließt die Welle ab, wenn eine Seite auf 0 HP ist. Bei beiden gewinnt der Angreifer."""
+        if self.player_hp > 0 and self.bot_hp > 0:
+            return False
+        both_down = self.player_hp <= 0 and self.bot_hp <= 0
+        won = attacker_id == self.user_id if both_down else self.bot_hp <= 0
+        await move_log.setze_ausgang(self.session_id, self.user_id if won else 0)
+        if won:
+            detail_text = f"🏆 **Welle {self.wave_num} gewonnen!** Du hast **{self.bot_card['name']}** besiegt!"
+        elif attacker_id == self.user_id:
+            detail_text = f"❌ **Welle {self.wave_num} verloren!** Du hast dich selbst besiegt."
+        else:
+            detail_text = f"❌ **Welle {self.wave_num} verloren!** **{self.bot_card['name']}** hat dich besiegt!"
+        self.result = won
+        self.stop()
+        await self._complete_wave(interaction, message, won=won, detail_text=detail_text)
+        return True
+
+    async def _run_enemy_turns(self, interaction: discord.Interaction, message: discord.Message | None) -> None:
+        """Gegnerzug, danach ist der Spieler wieder dran. Ist er betäubt, zieht der Gegner noch einmal."""
+        notice = await self._enemy_turn(interaction, message)
+        while notice is not None and self.stunned_next_turn.get(self.user_id, False):
+            self.stunned_next_turn[self.user_id] = False
+            if self.airborne_pending_landing.get(0):
+                self._consume_airborne_evade_marker(0)
+            _consume_turn_end_decay_effects(self.active_effects, self.user_id)
+            stunned_text = f"🛑 Du bist betäubt und setzt aus! **{self.bot_card['name']}** ist gleich noch einmal am Zug."
+            notice = await self._enemy_turn(interaction, message, intro=stunned_text)
+        if notice is None:
+            return  # Welle vorbei
+        self._mission_actor_turn = "player"
+        self.update_attack_buttons_mission()
+        await self._show_mission_state(interaction, message, self.create_current_embed(description=notice))
+
+    async def _show_mission_state(
+        self, interaction: discord.Interaction, message: discord.Message | None, embed: discord.Embed
+    ) -> None:
+        """Zeigt den Stand mit den Knöpfen des Spielers und speichert ihn."""
+        if message is None:
+            await interaction.followup.send(embed=embed, view=self, ephemeral=True)
+            return
+        try:
+            await interaction.followup.edit_message(message.id, embed=embed, view=self)
+        except Exception:
+            # Sonst blieben die grauen Knöpfe aus dem Gegnerzug stehen und die Mission hinge fest.
+            logging.warning("Missions-Nachricht nicht bearbeitbar, sie wird neu gesendet.", exc_info=True)
+            message = await _safe_send_channel(interaction, interaction.channel, embed=embed, view=self)
+            if message is None:
+                return
+        await self.persist_session(interaction.channel, status="active", battle_message=message)
+
+    def _choose_enemy_attack_index(self, bot_attacks: list[dict[str, Any]], standard_idx: int) -> int | None:
+        """Attacke des Gegners. ``None`` = alles gesperrt.
+
+        Es gewinnt der höchste Schaden. Damit kämen Schilde, Heilungen und Schwächungen nie
+        dran. „Gebrochene Zeitlinie“ gibt ihnen deshalb eigene Werte (``bot_priority``), für
+        die übrigen Operationen gibt es den Schalter ``mission_enemies_use_all_attacks``.
+        """
+        use_all = mission_enemies_use_all_attacks()
+        available: list[int] = []
+        scores: list[int] = []
+        for i, atk in enumerate(bot_attacks[:4]):
+            if self.special_lock_next_turn.get(0, 0) > 0 and i != standard_idx:
+                continue
+            if not _attack_allowed_at_self_hp(atk, self._hp_for(0), self._max_hp_for(0)):
+                continue
+            if self.is_attack_on_cooldown_bot(i):
+                continue
+            if atk.get("requires_reload") and self.is_reload_needed(0, i):
+                max_dmg = 0
+            else:
+                _min_dmg, max_dmg = _attack_total_damage_range(atk, max_only_bonus=0, flat_bonus=0)
+            score = max_dmg
+            if use_all or _is_operation_broken_timeline(self.mission_data):
+                score = max(score, int(atk.get("bot_priority", 0) or 0))
+                if use_all and i != standard_idx:
+                    # Seltene Fähigkeiten zuerst, dann die mit kurzer Abklingzeit.
+                    score = max(score, 20 + int(atk.get("cooldown_turns", 0) or 0))
+                if _attack_has_heal_component(atk) and self.bot_hp >= self.bot_max_hp:
+                    score = min(score, max_dmg)
+            available.append(i)
+            scores.append(score)
+        if not available:
+            return None
+        preferred_idx = _preferred_attack_index_for_restricted_bonus(
+            self.active_effects, 0, bot_attacks, available, standard_index=standard_idx
+        )
+        return preferred_idx if preferred_idx is not None else available[scores.index(max(scores))]
+
+    async def _enemy_turn(
+        self, interaction: discord.Interaction, message: discord.Message | None, *, intro: str | None = None
+    ) -> str | None:
+        """Ein Zug des Gegners. Liefert den Text für die Anzeige danach, ``None`` = Welle vorbei."""
+        actor_id = 0
+        defender_id = self.user_id
+        # Kurz große Gegnerkarte, dann der Angriff
         if message is not None:
             try:
                 self._mission_actor_turn = "bot"
                 self.update_attack_buttons_mission()
-                await message.edit(
-                    embed=self.create_bot_spotlight_embed(),
-                    view=self,
-                )
+                spotlight = self.create_bot_spotlight_embed()
+                if intro:
+                    spotlight.description = f"{intro}\n\n{spotlight.description or ''}".strip()
+                await message.edit(embed=spotlight, view=self)
             except Exception:
                 logging.exception("Failed to update mission battle before bot turn")
             await asyncio.sleep(random.uniform(2.0, 5.0))
 
-        defender_id = self.user_id
-        pre_burn_total_player, pre_bot_turn_events = _apply_dot_ticks_for_applier(
+        effect_events: list[str] = []
+        pre_burn_total, dot_tick_events = _apply_dot_ticks_for_applier(
             self.active_effects,
             target_id=defender_id,
-            applier_id=0,
+            applier_id=actor_id,
             damage_callback=(lambda amount: self._apply_non_heal_damage(defender_id, amount)),
         )
+        self._regen_tick_with_event(actor_id, effect_events)
+        for event_text in dot_tick_events:
+            self._append_effect_event(effect_events, event_text)
 
-        self.apply_regen_tick(0)
+        if self.stunned_next_turn.get(actor_id, False):
+            self.stunned_next_turn[actor_id] = False
+            if self.airborne_pending_landing.get(defender_id):
+                self._consume_airborne_evade_marker(defender_id)
+            self._end_enemy_turn()
+            if await self._finish_wave_if_over(interaction, message, attacker_id=actor_id):
+                return None
+            return "🛑 Bot war betäubt und setzt den Zug aus! Du bist wieder an der Reihe!"
 
-        if self.stunned_next_turn.get(0, False):
-            self.stunned_next_turn[0] = False
-            if self.airborne_pending_landing.get(self.user_id):
-                self._consume_airborne_evade_marker(self.user_id)
-            # v2.3.12: Auch im Betäubungs-Aussetzer zählt der Bot-Zug -> Bot-Cooldowns senken,
-            # damit Specials nicht einfrieren.
-            self.reduce_cooldowns_bot()
-            self.reduce_cooldowns_user()
-            # Zugende des Bots (Betäubungs-Aussetzer): Bot-Effekte verfallen lassen.
-            _consume_turn_end_decay_effects(self.active_effects, 0)
-            self._mission_actor_turn = "player"
-            self.update_attack_buttons_mission()
-            embed = self.create_current_embed(
-                description="🛑 Bot war betäubt und setzt den Zug aus! Du bist wieder an der Reihe!",
-            )
-            if message is not None:
-                await interaction.followup.edit_message(message.id, embed=embed, view=self)
-            else:
-                await interaction.followup.send(embed=embed, view=self, ephemeral=True)
-            if message is not None:
-                await self.persist_session(interaction.channel, status="active", battle_message=message)
-            return
-
-        # Bot-Angriff
-        bot_attacks = self.bot_card.get("attacks", [{"name": "Punch", "damage": 20}])
+        bot_attacks = self._attacks_for(actor_id) or [{"name": "Punch", "damage": 20}]
         standard_idx = _standard_attack_index(bot_attacks)
-        bot_effect_events: list[str] = []
-        for event_text in pre_bot_turn_events:
-            self._append_effect_event(bot_effect_events, event_text)
-        forced_bot_landing_attack = self.resolve_forced_landing_if_due(0, bot_effect_events)
-        is_forced_bot_landing = forced_bot_landing_attack is not None
-        forced_maestro_attack = self._forced_maestro_execute_attack(bot_effect_events)
-        # Wähle stärkste verfügbare Bot-Attacke (unter Berücksichtigung von Cooldown)
-        available_attacks = []
-        attack_damages = []
-        attack_scores = []
-        bot_hp_gate = self._hp_for(0)
-        bot_max_hp_gate = self._max_hp_for(0)
-        for i, atk in enumerate(bot_attacks[:4]):
-            if self.special_lock_next_turn.get(0, 0) > 0 and i != standard_idx:
-                continue
-            if not _attack_allowed_at_self_hp(atk, bot_hp_gate, bot_max_hp_gate):
-                continue
-            if not self.is_attack_on_cooldown_bot(i):
-                if atk.get("requires_reload") and self.is_reload_needed(0, i):
-                    max_dmg = 0
-                else:
-                    _min_dmg, max_dmg = _attack_total_damage_range(atk, max_only_bonus=0, flat_bonus=0) if isinstance(atk, dict) else (0, 0)
-                score = max_dmg
-                if _is_operation_broken_timeline(self.mission_data):
-                    score = max(score, int(atk.get("bot_priority", 0) or 0))
-                    if _attack_has_heal_component(atk) and self.bot_hp >= self.bot_max_hp:
-                        score = min(score, max_dmg)
-                available_attacks.append(i)
-                attack_damages.append(max_dmg)
-                attack_scores.append(score)
-
-        if available_attacks or is_forced_bot_landing or forced_maestro_attack is not None:
-            if forced_maestro_attack is not None:
-                best_index = -1
-                attack = forced_maestro_attack
-                damage = attack["damage"]
-            elif is_forced_bot_landing:
-                best_index = -1
-                attack = forced_bot_landing_attack
-                damage = attack["damage"]
-            else:
-                # Wähle die mit max Damage
-                preferred_idx = _preferred_attack_index_for_restricted_bonus(
-                    self.active_effects,
-                    0,
-                    [atk for atk in bot_attacks if isinstance(atk, dict)],
-                    available_attacks,
-                    standard_index=standard_idx,
-                )
-                best_index = preferred_idx if preferred_idx is not None else available_attacks[attack_scores.index(max(attack_scores))]
-                attack = bot_attacks[best_index]
-                damage = attack["damage"]
-            dmg_buff_bot = 0
-            attacker_hp = self._hp_for(0)
-            attacker_max_hp = self._max_hp_for(0)
-            defender_hp = self._hp_for(self.user_id)
-            defender_max_hp = self._max_hp_for(self.user_id)
-            conditional_self_pct = attack.get("bonus_if_self_hp_below_pct")
-            conditional_self_bonus = int(attack.get("bonus_damage_if_condition", 0) or 0)
-            if conditional_self_pct is not None and attacker_hp <= int(attacker_max_hp * float(conditional_self_pct)):
-                dmg_buff_bot += conditional_self_bonus
-            conditional_enemy_triggered = False
-            conditional_enemy_pct = attack.get("conditional_enemy_hp_below_pct")
-            if conditional_enemy_pct is not None and defender_hp <= int(defender_max_hp * float(conditional_enemy_pct)):
-                conditional_enemy_triggered = True
-                damage_if_condition = attack.get("damage_if_condition")
-                damage = _coerce_damage_input(damage_if_condition, default=0)
-            # Req. 19.6/19.7 (Kingpin „Zermalmender Griff"): reduzierter Schaden, solange das
-            # Ziel noch über einem HP-Schwellwert liegt.
-            reduced_hp_cfg = attack.get("reduced_damage_if_player_hp_at_least")
-            if isinstance(reduced_hp_cfg, dict) and defender_hp >= int(reduced_hp_cfg.get("hp", 0) or 0):
-                damage = _coerce_damage_input(reduced_hp_cfg.get("damage"), default=damage)
-            permanent_boost_bot = _permanent_damage_boost_amount(self.active_effects, 0)
-            if permanent_boost_bot > 0:
-                dmg_buff_bot += permanent_boost_bot
-                self._append_effect_event(bot_effect_events, f"Dauerhafte Schadenssteigerung aktiv: +{permanent_boost_bot} Schaden.")
-            if attack.get("add_absorbed_damage"):
-                absorbed_bonus = int(self.absorbed_damage.get(0, 0) or 0)
-                dmg_buff_bot += absorbed_bonus
-                self.absorbed_damage[0] = 0
-                base_min, base_max = _range_pair(damage)
-                base_text = str(base_min) if base_min == base_max else f"{base_min}-{base_max}"
-                self._append_effect_event(
-                    bot_effect_events,
-                    f"Kinetische Entladung: Grundschaden {base_text}, durch Absorption +{absorbed_bonus}.",
-                )
-            effective_attack = dict(attack)
-            effective_attack["damage"] = damage
-            is_damaging_attack = _attack_has_direct_damage(effective_attack)
-            attack_multiplier = 1.0
-            applied_flat_bonus_now = 0
-            force_max_damage = False
-            if is_damaging_attack:
-                if self.pending_flat_bonus_uses.get(0, 0) > 0:
-                    flat_bonus_now = int(self.pending_flat_bonus.get(0, 0))
-                    dmg_buff_bot += flat_bonus_now
-                    applied_flat_bonus_now = max(0, flat_bonus_now)
-                    self.pending_flat_bonus_uses[0] -= 1
-                    if self.pending_flat_bonus_uses[0] <= 0:
-                        self.pending_flat_bonus[0] = 0
-                    if flat_bonus_now > 0:
-                        self._append_effect_event(bot_effect_events, f"Verstärkung aktiv: +{flat_bonus_now} Schaden auf diesen Angriff.")
-                restricted_bonus_now, restricted_bonus_effect = _consume_restricted_flat_damage_bonus(
-                    self.active_effects,
-                    0,
-                    attack,
-                    attack_index=best_index,
-                    standard_index=standard_idx,
-                )
-                if restricted_bonus_now > 0:
-                    dmg_buff_bot += restricted_bonus_now
-                    applied_flat_bonus_now += max(0, restricted_bonus_now)
-                    source = str((restricted_bonus_effect or {}).get("source") or "Verstärkung")
-                    self._append_effect_event(bot_effect_events, f"{source}: +{restricted_bonus_now} Schaden auf diesen Angriff.")
-                if self.pending_multiplier_uses.get(0, 0) > 0:
-                    attack_multiplier = float(self.pending_multiplier.get(0, 1.0) or 1.0)
-                    self.pending_multiplier_uses[0] -= 1
-                    if self.pending_multiplier_uses[0] <= 0:
-                        self.pending_multiplier[0] = 1.0
-                    multiplier_pct = int(round((attack_multiplier - 1.0) * 100))
-                    if multiplier_pct > 0:
-                        self._append_effect_event(bot_effect_events, f"Verstärkung aktiv: +{multiplier_pct}% Schaden auf diesen Angriff.")
-                if self.force_max_next.get(0, 0) > 0:
-                    force_max_damage = True
-                    self.force_max_next[0] -= 1
-            guaranteed_hit = bool(attack.get("guaranteed_hit_if_condition") and conditional_enemy_triggered)
-            is_bot_reload_action = bool((not is_forced_bot_landing) and attack.get("requires_reload") and self.is_reload_needed(0, best_index))
-            bot_attack_name = str(attack.get("reload_name") or "Nachladen") if is_bot_reload_action else attack["name"]
-            action_type = _attack_kind_label(
-                attack,
-                attacks=bot_attacks,
-                attack_index=best_index,
-                is_reload_action=is_bot_reload_action,
-                is_forced_landing=is_forced_bot_landing,
-            )
-            miss_reason: str | None = None
-            # Flammenwand auf dem Boss (Mission): Standard -> abgebrochen (+15), Fähigkeit -> Caster heilt 12.
-            attack_interrupted = (not is_bot_reload_action) and _consume_interrupt_effect(self, 0, attack, bot_effect_events)
-            # Bot kann ebenfalls verwirrt sein: 77% Selbstschaden, 23% normaler Treffer
-            bot_hits_enemy = True
-            self_damage = 0
-            if is_bot_reload_action:
-                actual_damage, is_critical = 0, False
-                bot_hits_enemy = False
-                self.set_reload_needed(0, best_index, False)
-            elif attack_interrupted:
-                actual_damage, is_critical = 0, False
-                bot_hits_enemy = False
-            else:
-                min_damage = 0
-                max_damage = 0
-                defender_has_stealth = self.has_stealth(self.user_id)
-                guaranteed_hit = guaranteed_hit or self.consume_guaranteed_hit(0)
-                if guaranteed_hit:
-                    self.blind_next_attack[0] = 0.0
-                    self.consume_confusion_if_any(0)
-                    self._append_effect_event(bot_effect_events, "Dieser Angriff trifft garantiert.")
-                blind_chance = float(self.blind_next_attack.get(0, 0.0) or 0.0)
-                blind_miss = False
-                if blind_chance > 0:
-                    self.blind_next_attack[0] = 0.0
-                    blind_miss = random.random() < blind_chance
-                current_attack_profile = dict(attack)
-                current_attack_profile["damage"] = damage
-                _min_threshold_damage, max_dmg_threshold = _attack_total_damage_range(
-                    current_attack_profile,
-                    max_only_bonus=0,
-                    flat_bonus=dmg_buff_bot,
-                )
-                if blind_miss:
-                    miss_reason = f"durch Blendung ({int(round(blind_chance * 100))}% Verfehlchance)"
-                    actual_damage, is_critical = 0, False
-                    bot_hits_enemy = False
-                    self.confused_next_turn[0] = False
-                elif hasattr(self, 'confused_next_turn') and self.confused_next_turn.get(0, False):
-                    if random.random() < 0.77:
-                        self_damage = random.randint(15, 20) if max_dmg_threshold <= 100 else random.randint(40, 60)
-                        self._apply_non_heal_damage_with_event(
-                            bot_effect_events,
-                            0,
-                            self_damage,
-                            source="Verwirrung",
-                            self_damage=True,
-                        )
-                        miss_reason = "durch Verwirrung, stattdessen Selbsttreffer"
-                        actual_damage, is_critical = 0, False
-                        bot_hits_enemy = False
-                    else:
-                        actual_damage, is_critical, min_damage, max_damage = self.roll_attack_damage(
-                            attack,
-                            damage,
-                            dmg_buff_bot,
-                            attack_multiplier,
-                            force_max_damage,
-                            guaranteed_hit,
-                        )
-                        self._append_multi_hit_roll_event(bot_effect_events)
-                        if (
-                        defender_has_stealth
-                        and actual_damage > 0
-                        and not guaranteed_hit
-                        and not bool(attack.get("ignore_defense") or attack.get("ignore_shield") or attack.get("unblockable"))
-                    ):
-                            actual_damage = 0
-                            is_critical = False
-                            bot_hits_enemy = False
-                            miss_reason = "durch Tarnung"
-                            self.consume_stealth(self.user_id)
-                    # Confusion verbraucht
-                    self.confused_next_turn[0] = False
-                else:
-                    actual_damage, is_critical, min_damage, max_damage = self.roll_attack_damage(
-                        attack,
-                        damage,
-                        dmg_buff_bot,
-                        attack_multiplier,
-                        force_max_damage,
-                        guaranteed_hit,
-                    )
-                    self._append_multi_hit_roll_event(bot_effect_events)
-                    if (
-                        defender_has_stealth
-                        and actual_damage > 0
-                        and not guaranteed_hit
-                        and not bool(attack.get("ignore_defense") or attack.get("ignore_shield") or attack.get("unblockable"))
-                    ):
-                        actual_damage = 0
-                        is_critical = False
-                        bot_hits_enemy = False
-                        miss_reason = "durch Tarnung"
-                        self.consume_stealth(self.user_id)
-
-            if bot_hits_enemy and actual_damage > 0:
-                before_override = int(actual_damage)
-                actual_damage, override_effect = _consume_next_standard_damage_override(
-                    self.active_effects,
-                    0,
-                    attack_index=best_index,
-                    standard_index=standard_idx,
-                    current_damage=actual_damage,
-                )
-                if override_effect is not None and actual_damage != before_override:
-                    source = str(override_effect.get("source") or "Effekt")
-                    self._append_effect_event(bot_effect_events, f"{source}: Standardangriff {before_override} -> {actual_damage} Schaden.")
-                before_capped = int(actual_damage)
-                actual_damage, capped_bonus, capped_effect = _consume_capped_damage_multiplier(self.active_effects, 0, actual_damage)
-                if capped_effect is not None and capped_bonus > 0:
-                    source = str(capped_effect.get("source") or "Geheimakte")
-                    self._append_effect_event(bot_effect_events, f"{source}: Schaden {before_capped} -> {actual_damage} (+{capped_bonus}, max. +{_effect_amount_label(capped_effect.get('max_bonus', 0))}).")
-                boost_text = _boosted_damage_effect_text(actual_damage, attack_multiplier, applied_flat_bonus_now)
-                if True:
-                    if boost_text:
-                        self._append_effect_event(bot_effect_events, boost_text)
-                    defender_hp_before = self._hp_for(self.user_id)
-                    reduced_damage, overflow_self_damage, outgoing_modifier = self._apply_outgoing_attack_modifiers_with_details(
-                        0,
-                        actual_damage,
-                    )
-                    if reduced_damage != actual_damage:
-                        modifier_source = str((outgoing_modifier or {}).get("source") or "").strip()
-                        self._append_effect_event(
-                            bot_effect_events,
-                            _outgoing_reduction_effect_text(
-                                int(actual_damage),
-                                int(reduced_damage),
-                                source=modifier_source or None,
-                            ),
-                        )
-                        actual_damage = reduced_damage
-                    if overflow_self_damage > 0:
-                        modifier_source = str((outgoing_modifier or {}).get("source") or "").strip()
-                        self._apply_non_heal_damage_with_event(
-                            bot_effect_events,
-                            0,
-                            overflow_self_damage,
-                            source=_overflow_recoil_source(modifier_source or None),
-                            self_damage=True,
-                        )
-                    if actual_damage <= 0:
-                        is_critical = False
-
-                    bypass_all_defense = bool(attack.get("ignore_defense") or attack.get("ignore_shield") or attack.get("unblockable"))
-                    before_incoming_multiplier = int(actual_damage)
-                    actual_damage, incoming_multiplier_effect = _consume_incoming_damage_multiplier(
-                        self.active_effects,
-                        self.user_id,
-                        actual_damage,
-                    )
-                    if incoming_multiplier_effect is not None and actual_damage != before_incoming_multiplier:
-                        source = str(incoming_multiplier_effect.get("source") or "Effekt")
-                        self._append_effect_event(bot_effect_events, f"{source}: Eingehender Schaden {before_incoming_multiplier} -> {actual_damage}.")
-                    incoming_raw_damage = int(actual_damage)
-                    absorbed_before = int(self.absorbed_damage.get(self.user_id, 0) or 0)
-                    final_damage, reflected_damage, dodged, counter_damage, incoming_modifier = self._resolve_incoming_modifiers_with_details(
-                        self.user_id,
-                        actual_damage,
-                        ignore_evade=(guaranteed_hit and not self.has_airborne(self.user_id)),
-                        ignore_all_defense=bypass_all_defense,
-                        incoming_min_damage=min_damage,
-                    )
-                    absorbed_after = int(self.absorbed_damage.get(self.user_id, 0) or 0)
-                    self._append_incoming_resolution_events(
-                        bot_effect_events,
-                        defender_name=self.player_card["name"],
-                        raw_damage=incoming_raw_damage,
-                        final_damage=int(final_damage),
-                        reflected_damage=int(reflected_damage),
-                        dodged=bool(dodged),
-                        counter_damage=int(counter_damage),
-                        modifier_details=incoming_modifier,
-                        absorbed_before=absorbed_before,
-                        absorbed_after=absorbed_after,
-                    )
-                    if dodged:
-                        readable_source = _readable_effect_source((incoming_modifier or {}).get("source"))
-                        miss_reason = f"durch {readable_source}" if readable_source else "durch Ausweichen"
-                        actual_damage = 0
-                        bot_hits_enemy = False
-                        is_critical = False
-                    else:
-                        actual_damage = max(0, int(final_damage))
-                        shield_break_counter = 0
-                        if actual_damage > 0 and not bypass_all_defense:
-                            actual_damage, shield_break_counter = _consume_shield_damage_logged(
-                                self,
-                                self.user_id,
-                                actual_damage,
-                                bot_effect_events,
-                            )
-                            if shield_break_counter > 0:
-                                self._append_effect_event(bot_effect_events, f"Schild zerbricht und verursacht {shield_break_counter} Rückschaden.")
-                        if actual_damage > 0:
-                            self._apply_non_heal_damage(self.user_id, actual_damage)
-                        else:
-                            is_critical = False
-                        if shield_break_counter > 0:
-                            self._apply_non_heal_damage_with_event(
-                                bot_effect_events,
-                                0,
-                                shield_break_counter,
-                                source="Schildbruch",
-                                self_damage=False,
-                            )
-                    if reflected_damage > 0:
-                        self._apply_non_heal_damage_with_event(
-                            bot_effect_events,
-                            0,
-                            reflected_damage,
-                            source="Reflexions-Rückschaden",
-                            self_damage=False,
-                        )
-                    if counter_damage > 0:
-                        self._apply_non_heal_damage_with_event(
-                            bot_effect_events,
-                            0,
-                            counter_damage,
-                            source="Konter-Rückschaden",
-                            self_damage=False,
-                        )
-                    self._guard_non_heal_damage_result(self.user_id, defender_hp_before, "mission_bot_attack")
-                    hit_heal, heal_effect = _consume_attack_heal(self.active_effects, 0)
-                    if hit_heal > 0:
-                        healed_now = self.heal_player(0, hit_heal)
-                        if healed_now > 0:
-                            self._append_effect_event(bot_effect_events, f"{str((heal_effect or {}).get('source') or 'Trefferheilung')}: Treffer heilt {healed_now} HP.")
-                if not bot_hits_enemy or int(actual_damage or 0) <= 0:
-                    is_critical = False
-
-            self_damage_value = _resolve_self_damage_value(attack.get("self_damage", 0))
-            if self_damage_value > 0:
-                self._apply_non_heal_damage_with_event(
-                    bot_effect_events,
-                    0,
-                    self_damage_value,
-                    source=f"{bot_attack_name} / Rückstoß",
-                    self_damage=True,
-                )
-
-            trap_self_damage = _consume_attack_self_damage_effect(
-                self.active_effects,
-                0,
-                special_attack=bool(not attack.get("is_standard_attack")),
-            )
-            if trap_self_damage > 0:
-                self._apply_non_heal_damage_with_event(
-                    bot_effect_events,
-                    0,
-                    trap_self_damage,
-                    source="Vorbereiteter Gegeneffekt",
-                    self_damage=True,
-                )
-
-            heal_data = attack.get("heal")
-            if (
-                str(self.bot_card.get("name") or "").strip().lower() == "kingpin"
-                and str(bot_attack_name or "").strip() == "Bestechungs-Versuch"
-            ):
-                # v2.3.5 (2026-05-31, Balance-Notiz): deutlich abgeschwächt – 20 HP wenn der
-                # Spieler in der Vorrunde 0 Schaden gemacht hat, sonst 15 HP (vorher 30/35).
-                heal_data = [20, 20] if int(self._last_player_damage_dealt or 0) <= 0 else [15, 15]
-            # Req. 17.6/17.7: MODOK „Berechnete Heilung" heilt 30 statt 15, wenn der Spieler
-            # in der vorherigen Runde eine Cooldown-Fähigkeit eingesetzt hat.
-            boosted_heal = attack.get("heal_if_player_used_cd_last_round")
-            if boosted_heal is not None and bool(self.mission_data.get("player_used_cd_last_round")):
-                heal_data = [int(boosted_heal), int(boosted_heal)]
-            if heal_data is not None:
-                heal_chance = float(attack.get("heal_chance", 1.0) or 1.0)
-                if random.random() <= heal_chance:
-                    heal_amount = _random_int_from_range(heal_data)
-                    healed_now = self.heal_player(0, heal_amount)
-                    if healed_now > 0:
-                        self._append_effect_event(bot_effect_events, f"Heilung: +{healed_now} HP.")
-
-            # System-Optimierung u.ä.: bedingte Selbstheilung unter X% HP (Mission, Boss).
-            _apply_conditional_self_heal(self, 0, attack, bot_effect_events)
-
-            lifesteal_ratio = float(attack.get("lifesteal_ratio", 0.0) or 0.0)
-            if lifesteal_ratio > 0 and bot_hits_enemy and actual_damage > 0:
-                lifesteal_heal = self.heal_player(0, int(round(actual_damage * lifesteal_ratio)))
-                if lifesteal_heal > 0:
-                    self._append_effect_event(bot_effect_events, f"Lebensraub: +{lifesteal_heal} HP.")
-
-            self.player_hp = max(0, self.player_hp)
-            self.bot_hp = max(0, self.bot_hp)
-            self._mark_maestro_execute_if_needed(bot_effect_events)
-            self._sync_maestro_execute_for_current_hp(bot_effect_events)
-
-            self.round_counter += 1
-
-            if not is_bot_reload_action:
-                self.activate_delayed_defense_after_attack(
-                    0,
-                    bot_effect_events,
-                    attack_landed=bool(bot_hits_enemy and int(actual_damage or 0) > 0),
-                )
-
-            # SIDE EFFECTS: Apply new effects from bot attack
-            effects = attack.get("effects", [])
-            bot_burning_duration_for_dynamic_cooldown: int | None = None
-            for effect in effects:
-                # 70% Fix-Chance für Verwirrung
-                chance = 0.7 if effect.get('type') == 'confusion' else effect.get('chance', 1.0)
-                if random.random() >= chance:
-                    continue
-                target = effect.get("target", "enemy")
-                target_id = 0 if target == "self" else self.user_id
-                eff_type = effect.get("type")
-                if target != "self" and not bot_hits_enemy and eff_type not in {"stun"}:
-                    continue
-                if _apply_word_runtime_effect(self, bot_effect_events, eff_type=str(eff_type), target_id=target_id, attack_name=bot_attack_name, effect=effect):
-                    continue
-                if eff_type == "stealth":
-                    self.grant_stealth(target_id)
-                    self._append_effect_event(bot_effect_events, "Schutz aktiv: Der nächste gegnerische Angriff wird geblockt.")
-                elif _is_dot_effect_type(eff_type):
-                    duration, burn_damage = _append_dot_effect(
-                        self.active_effects,
-                        target_id=target_id,
-                        attacker_id=0,
-                        effect_type=eff_type,
-                        duration=effect.get("duration"),
-                        damage=effect.get("damage"),
-                    )
-                    if attack.get("cooldown_from_burning_plus") is not None:
-                        prev_duration = bot_burning_duration_for_dynamic_cooldown or 0
-                        bot_burning_duration_for_dynamic_cooldown = max(prev_duration, duration)
-                    self._append_effect_event(bot_effect_events, f"{_dot_label(eff_type)} aktiv: {burn_damage} Schaden für {duration} Runden.")
-                elif eff_type == 'confusion':
-                    self.set_confusion(target_id, 0)
-                    self._append_effect_event(bot_effect_events, "Verwirrung wurde angewendet.")
-                elif eff_type == "stun":
-                    self.stunned_next_turn[target_id] = True
-                    self._append_effect_event(bot_effect_events, "Betäubung: Der Gegner setzt den nächsten Zug aus.")
-                elif eff_type == "damage_boost":
-                    amount = _effect_amount(effect, "amount", 0)
-                    uses = int(effect.get("uses", 1) or 1)
-                    _queue_flat_damage_boost(
-                        self,
-                        bot_effect_events,
-                        target_id=target_id,
-                        applier_id=0,
-                        attack_name=str(bot_attack_name),
-                        amount=amount,
-                        uses=uses,
-                        effect=effect,
-                    )
-                elif eff_type == "attack_heal":
-                    uses = int(effect.get("uses", 1) or 1)
-                    _append_active_effect(self.active_effects, target_id, "attack_heal", 0, amount=effect.get("amount", 0), uses=uses, source=bot_attack_name)
-                    self._append_effect_event(bot_effect_events, _effect_source_text(bot_attack_name, f"Trefferheilung aktiv: +{_effect_amount_label(effect.get('amount', 0))} HP für {uses} eigene Treffer."))
-                elif eff_type == "damage_multiplier":
-                    mult = float(effect.get("multiplier", 1.0) or 1.0)
-                    uses = int(effect.get("uses", 1) or 1)
-                    self.pending_multiplier[target_id] = max(self.pending_multiplier.get(target_id, 1.0), mult)
-                    self.pending_multiplier_uses[target_id] = max(self.pending_multiplier_uses.get(target_id, 0), uses)
-                elif eff_type == "capped_damage_multiplier":
-                    _append_active_effect(
-                        self.active_effects,
-                        target_id,
-                        "capped_damage_multiplier",
-                        0,
-                        multiplier=max(1.0, float(effect.get("multiplier", 1.0) or 1.0)),
-                        max_bonus=effect.get("max_bonus", 0),
-                        uses=max(1, int(effect.get("uses", 1) or 1)),
-                        source=bot_attack_name,
-                    )
-                elif eff_type == "next_standard_damage_override":
-                    _append_active_effect(
-                        self.active_effects,
-                        target_id,
-                        "next_standard_damage_override",
-                        0,
-                        turns=max(1, int(effect.get("turns", 1) or 1)),
-                        damage=effect.get("damage", 0),
-                        source=bot_attack_name,
-                    )
-                    self._append_effect_event(bot_effect_events, _effect_source_text(bot_attack_name, f"Nächster Standardangriff wird auf {_effect_amount_label(effect.get('damage', 0))} Schaden gesetzt."))
-                elif eff_type == "force_max":
-                    uses = int(effect.get("uses", 1) or 1)
-                    self.force_max_next[target_id] = max(self.force_max_next.get(target_id, 0), uses)
-                    self._append_effect_event(bot_effect_events, _effect_source_text(bot_attack_name, "Nächster Angriff verursacht Maximalschaden."))
-                elif eff_type == "guaranteed_hit":
-                    uses = int(effect.get("uses", 1) or 1)
-                    self.guaranteed_hit_next[target_id] = max(self.guaranteed_hit_next.get(target_id, 0), uses)
-                    self._append_effect_event(bot_effect_events, _effect_source_text(bot_attack_name, "Nächster Angriff trifft garantiert."))
-                elif eff_type == "damage_reduction":
-                    percent = float(effect.get("percent", 0.0) or 0.0)
-                    turns = int(effect.get("turns", 1) or 1)
-                    self.queue_incoming_modifier(target_id, percent=percent, turns=turns, source=bot_attack_name)
-                    self._append_effect_event(
-                        bot_effect_events,
-                        _effect_source_text(bot_attack_name, f"Eingehender Schaden reduziert um {int(round(percent * 100))}% ({turns} Runde(n))."),
-                    )
-                elif eff_type == "damage_reduction_sequence":
-                    sequence = effect.get("sequence", [])
-                    if isinstance(sequence, list):
-                        for pct in sequence:
-                            self.queue_incoming_modifier(target_id, percent=float(pct or 0.0), turns=1, source=bot_attack_name)
-                        if sequence:
-                            seq_text = " -> ".join(f"{int(round(float(p) * 100))}%" for p in sequence)
-                            self._append_effect_event(bot_effect_events, _effect_source_text(bot_attack_name, f"Block-Sequenz vorbereitet: {seq_text}."))
-                elif eff_type == "damage_reduction_flat":
-                    amount = effect.get("amount", 0)
-                    turns = int(effect.get("turns", 1) or 1)
-                    self.queue_incoming_modifier(target_id, flat=amount, turns=turns, source=bot_attack_name)
-                    self._append_effect_event(
-                        bot_effect_events,
-                        _effect_source_text(bot_attack_name, f"Eingehender Schaden reduziert um {amount} ({turns} Runde(n))."),
-                    )
-                elif eff_type == "enemy_next_attack_reduction_percent":
-                    percent = float(effect.get("percent", 0.0) or 0.0)
-                    turns = int(effect.get("turns", 1) or 1)
-                    self.queue_outgoing_attack_modifier(target_id, percent=percent, turns=turns, source=bot_attack_name)
-                    self._append_effect_event(
-                        bot_effect_events,
-                        _effect_source_text(bot_attack_name, f"Nächster gegnerischer Angriff: -{int(round(percent * 100))}% Schaden."),
-                    )
-                elif eff_type == "enemy_next_attack_reduction_flat":
-                    amount = effect.get("amount", 0)
-                    turns = int(effect.get("turns", 1) or 1)
-                    self.queue_outgoing_attack_modifier(target_id, flat=amount, turns=turns, source=bot_attack_name)
-                    self._append_effect_event(
-                        bot_effect_events,
-                        _effect_source_text(bot_attack_name, f"Nächster gegnerischer Angriff: -{amount} Schaden (mit Überlauf-Rückstoß)."),
-                    )
-                elif eff_type == "reflect":
-                    reduce_percent = float(effect.get("reduce_percent", 0.0) or 0.0)
-                    reflect_ratio = float(effect.get("reflect_ratio", 0.0) or 0.0)
-                    reflect_flat = effect.get("flat", 0)
-                    self.queue_incoming_modifier(
-                        target_id,
-                        percent=reduce_percent,
-                        reflect=reflect_ratio,
-                        flat=0,
-                        turns=1,
-                        source=bot_attack_name,
-                    )
-                    if self.incoming_modifiers.get(target_id):
-                        self.incoming_modifiers[target_id][-1]["reflect_flat"] = reflect_flat
-                    reduce_pct = int(round(max(0.0, reduce_percent) * 100))
-                    reflect_pct = int(round(max(0.0, reflect_ratio) * 100))
-                    flat_text = f" und {_effect_amount_label(reflect_flat)} fixer Rückschaden ausgelöst werden" if _range_pair(reflect_flat)[1] > 0 else ""
-                    self._append_effect_event(
-                        bot_effect_events,
-                        _effect_source_text(
-                            bot_attack_name,
-                            f"Reflexion aktiv: Nächster eingehender Angriff wird um {reduce_pct}% reduziert, {reflect_pct}% des verhinderten Schadens werden zurückgeworfen{flat_text}.",
-                        ),
-                    )
-                elif eff_type == "absorb_store":
-                    percent = float(effect.get("percent", 0.0) or 0.0)
-                    max_store = effect.get("max_store")
-                    self.queue_incoming_modifier(
-                        target_id,
-                        percent=percent,
-                        store_ratio=1.0,
-                        max_store=(int(max_store) if max_store is not None else None),
-                        turns=1,
-                        source=bot_attack_name,
-                    )
-                    self._append_effect_event(bot_effect_events, _effect_source_text(bot_attack_name, "Absorption aktiv: Verhinderter Schaden wird gespeichert."))
-                elif eff_type == "cap_damage":
-                    cap_setting = effect.get("max_damage", 0)
-                    if str(cap_setting).strip().lower() == "attack_min":
-                        self.queue_incoming_modifier(target_id, cap="attack_min", turns=1, source=bot_attack_name)
-                        self._append_effect_event(
-                            bot_effect_events,
-                            _effect_source_text(bot_attack_name, "Schadenslimit aktiv: Nächster Treffer wird auf dessen Mindestschaden begrenzt."),
-                        )
-                    else:
-                        max_damage = cap_setting
-                        self.queue_incoming_modifier(target_id, cap=max_damage, turns=1, source=bot_attack_name)
-                        self._append_effect_event(
-                            bot_effect_events,
-                            _effect_source_text(bot_attack_name, f"Schadenslimit aktiv: Maximal {_effect_amount_label(max_damage)} Schaden beim nächsten Treffer."),
-                        )
-                elif eff_type == "evade":
-                    counter = effect.get("counter", 0)
-                    self.queue_incoming_modifier(target_id, evade=True, counter=counter, turns=1, source=bot_attack_name)
-                    self._append_effect_event(bot_effect_events, _effect_source_text(bot_attack_name, "Ausweichen aktiv: Der nächste gegnerische Angriff verfehlt."))
-                elif eff_type == "special_lock":
-                    turns = max(1, int(effect.get("turns", 1) or 1))
-                    # +1 bei Selbst-Sperre gleicht den End-of-Turn-Decrement im selben Zug aus.
-                    lock_turns = turns + 1 if target == "self" else turns
-                    self.special_lock_next_turn[target_id] = max(self.special_lock_next_turn.get(target_id, 0), lock_turns)
-                    self._append_effect_event(bot_effect_events, f"{self._card_name_for(target_id)}: Spezialfähigkeiten für {turns} Runde(n) gesperrt.")
-                elif eff_type in {"enemy_attack_self_damage", "enemy_special_self_damage", "enemy_next_special_self_damage"}:
-                    turns = max(1, int(effect.get("turns", 1) or 1))
-                    amount = max(0, _effect_amount(effect, "amount", 0))
-                    _append_active_effect(self.active_effects, target_id, str(eff_type), 0, turns=turns, amount=amount, source=bot_attack_name)
-                    self._append_effect_event(bot_effect_events, f"Vorbereiteter Gegeneffekt: {amount} Selbstschaden beim passenden Angriff.")
-                elif eff_type == "next_player_heal_negation":
-                    # Req. 20.4 (Agatha „Darkhold-Fluch"): die nächste heilende Spielerfähigkeit
-                    # heilt 0 HP. Konsumiert wird der Marker beim nächsten Spieler-Heal.
-                    self.mission_data["player_heal_negation_pending"] = True
-                    self._append_effect_event(bot_effect_events, "Darkhold-Fluch: Die nächste heilende Fähigkeit des Spielers heilt 0 HP.")
-                elif eff_type == "blind":
-                    miss_chance = float(effect.get("miss_chance", 0.5) or 0.5)
-                    self.blind_next_attack[target_id] = max(self.blind_next_attack.get(target_id, 0.0), miss_chance)
-                    self._append_effect_event(bot_effect_events, f"Blendung aktiv: {int(round(miss_chance * 100))}% Verfehlchance beim nächsten Angriff.")
-                elif eff_type == "regen":
-                    turns = int(effect.get("turns", 1) or 1)
-                    heal = effect.get("heal", 0)
-                    self.active_effects[target_id].append({"type": "regen", "duration": turns, "heal": heal, "applier": 0})
-                    self._append_effect_event(bot_effect_events, f"Regeneration aktiviert: +{heal} HP für {turns} Runde(n).")
-                elif eff_type == "heal":
-                    heal_data_effect = effect.get("amount", 0)
-                    heal_amount = _random_int_from_range(heal_data_effect)
-                    healed_effect = self.heal_player(target_id, heal_amount)
-                    if healed_effect > 0:
-                        self._append_effect_event(bot_effect_events, f"Heileffekt: +{healed_effect} HP.")
-                elif eff_type == "mix_heal_or_max":
-                    _apply_mix_heal_or_max_effect(self, target_id, effect, bot_effect_events)
-                elif eff_type == "delayed_defense_after_next_attack":
-                    defense_mode = str(effect.get("defense", "")).strip().lower()
-                    counter = effect.get("counter", 0)
-                    self.queue_delayed_defense(target_id, defense_mode, counter=counter, source=bot_attack_name)
-                    self._append_effect_event(bot_effect_events, _effect_source_text(bot_attack_name, "Schutz vorbereitet: Wird nach dem nächsten eigenen Angriff aktiv."))
-                elif eff_type == "airborne_two_phase":
-                    self.start_airborne_two_phase(
-                        target_id,
-                        effect.get("landing_damage", [20, 40]),
-                        bot_effect_events,
-                        landing_attack=(effect.get("landing_attack") if isinstance(effect.get("landing_attack"), dict) else None),
-                        source_attack_index=best_index if not is_forced_bot_landing else None,
-                        cooldown_turns=int(attack.get("cooldown_turns", 0) or 0),
-                    )
-            # Kein separater Log – Effekte werden inline in der Angriffszeile angezeigt
-
-            _prepend_action_context_events(
-                bot_effect_events,
-                action_type=action_type,
-                actual_damage=int(actual_damage or 0),
-                miss_reason=miss_reason,
-                heal_amount=_extract_heal_amount_from_events(bot_effect_events),
-                is_reload_action=is_bot_reload_action,
-            )
-
-            # v2.3.5 (Req. 15): Spezialfähigkeit des Gegners/Bosses als eigene, fett markierte
-            # Zeile ganz oben hervorheben, wenn eine Nicht-Standard-Attacke mit Effekt/Heilung
-            # ausgelöst wurde – damit klar ist, WAS gerade passiert ist.
-            if (
-                isinstance(attack, dict)
-                and not is_bot_reload_action
-                and not bool(attack.get("is_standard_attack"))
-                and (bool(attack.get("effects")) or attack.get("heal") is not None)
-            ):
-                special_line = render_boss_special_activation(
-                    str(self.bot_card.get("name") or ""),
-                    str(bot_attack_name or ""),
-                    str(attack.get("info") or "").strip(),
-                )
-                if special_line:
-                    bot_effect_events.insert(0, special_line)
-
-            if self.battle_log_message:
-                log_embed = self.battle_log_message.embeds[0] if self.battle_log_message.embeds else create_battle_log_embed()
-                log_embed = update_battle_log(
-                    log_embed,
-                    self.bot_card["name"],
-                    self.player_card["name"],
-                    bot_attack_name,
-                    actual_damage,
-                    is_critical,
-                    "Bot",
-                    interaction.user,
-                    self.round_counter,
-                    self.player_hp,
-                    attacker_remaining_hp=self.bot_hp,
-                    pre_effect_damage=pre_burn_total_player,
-                    attacker_status_icons=self._status_icons(0),
-                    defender_status_icons=self._status_icons(self.user_id),
-                    effect_events=bot_effect_events,
-                )
-                await self._safe_edit_battle_log(log_embed)
-            await self._log_mission_attack_event(
-                attacker_user_id=0,
-                defender_user_id=self.user_id,
-                attacker_name=self.bot_card["name"],
-                attack_name=bot_attack_name,
-                actual_damage=int(actual_damage or 0),
-                is_critical=bool(is_critical),
-                round_number=int(self.round_counter),
-                defender_remaining_hp=int(self.player_hp),
-                attacker_remaining_hp=int(self.bot_hp),
-                pre_effect_damage=int(pre_burn_total_player or 0),
-                self_hit_damage=int(self_damage if not bot_hits_enemy and 'self_damage' in locals() else 0),
-                effect_events=bot_effect_events,
-            )
-            if self.airborne_pending_landing.get(self.user_id):
-                self._consume_airborne_evade_marker(self.user_id)
-
-            if (not is_forced_bot_landing) and (not is_bot_reload_action) and attack.get("requires_reload"):
-                self.set_reload_needed(0, best_index, True)
-
-            if self.special_lock_next_turn.get(0, 0) > 0:
-                self.special_lock_next_turn[0] = max(0, self.special_lock_next_turn.get(0, 0) - 1)
-
-            if self.player_hp <= 0:
-                self.result = False
-                self.stop()
-                await self._complete_wave(
-                    interaction,
-                    message,
-                    won=False,
-                    detail_text=f"❌ **Welle {self.wave_num} verloren!** **{self.bot_card['name']}** hat dich besiegt!",
-                )
-                return
-
-            if not is_forced_bot_landing:
-                # Cooldown für Bot (kartenspezifisch oder stark)
-                dynamic_cooldown_turns = _resolve_dynamic_cooldown_from_burning(
-                    attack,
-                    bot_burning_duration_for_dynamic_cooldown,
-                )
-                custom_cooldown_turns = _resolve_final_damage_cooldown_turns(attack, actual_damage)
-                starts_after_landing = _starts_cooldown_after_landing(attack)
-                if dynamic_cooldown_turns > 0:
-                    current_cd = self.bot_attack_cooldowns.get(best_index, 0)
-                    self.bot_attack_cooldowns[best_index] = max(current_cd, dynamic_cooldown_turns)
-                    bonus_for_dynamic_cd = max(0, int(attack.get("cooldown_from_burning_plus", 0) or 0))
-                    self._append_effect_event(
-                        bot_effect_events,
-                        f"Gammastrahl-Abklingzeit: {dynamic_cooldown_turns} (Effektdauer {bot_burning_duration_for_dynamic_cooldown} + {bonus_for_dynamic_cd}).",
-                    )
-                elif best_index >= 0 and (not starts_after_landing) and custom_cooldown_turns > 0:
-                    current_cd = self.bot_attack_cooldowns.get(best_index, 0)
-                    self.bot_attack_cooldowns[best_index] = max(current_cd, custom_cooldown_turns)
-                elif best_index >= 0 and self.mission_is_strong_attack(damage, dmg_buff_bot):
-                    self.start_attack_cooldown_bot(best_index, 2)
-            else:
-                landing_cd_index = forced_bot_landing_attack.get("cooldown_attack_index")
-                landing_cd_turns = int(forced_bot_landing_attack.get("cooldown_turns", 0) or 0)
-                if isinstance(landing_cd_index, int) and landing_cd_index >= 0 and landing_cd_turns > 0:
-                    current_cd = self.bot_attack_cooldowns.get(landing_cd_index, 0)
-                    self.bot_attack_cooldowns[landing_cd_index] = max(current_cd, landing_cd_turns)
-
-            # v2.3.12: Bot-Cooldowns IMMER genau einmal pro Bot-Zug senken – auch bei der
-            # Standardattacke. Vorher wurde reduce_cooldowns_bot() nur in den Spezial-Zweigen
-            # aufgerufen, sodass Specials auf ihrem Cooldown einfroren, sobald der Bot nur noch
-            # die Standardattacke nutzte (Bug: Maestro dauerhaft auf 2/2/5).
-            self.reduce_cooldowns_bot()
-            # Reduce Cooldowns for User nach Bot-Zug
-            self.reduce_cooldowns_user()
-
-            # Falls der Bot sich selbst/über Effekte besiegt hat, Welle sofort beenden.
-            if self.bot_hp <= 0:
-                self.result = True
-                self.stop()
-                await self._complete_wave(
-                    interaction,
-                    message,
-                    won=True,
-                    detail_text=f"🏆 **Welle {self.wave_num} gewonnen!** Du hast **{self.bot_card['name']}** besiegt!",
-                )
-                return
-            if self.player_hp <= 0:
-                self.result = False
-                self.stop()
-                await self._complete_wave(
-                    interaction,
-                    message,
-                    won=False,
-                    detail_text=f"❌ **Welle {self.wave_num} verloren!** Der Bot hat dich besiegt.",
-                )
-                return
-
-            # Zugende des Bots: Bot-Effekte verfallen lassen (mirror PvP).
-            _consume_turn_end_decay_effects(self.active_effects, 0)
-            # Update UI für nächsten Spieler-Zug
-            self._mission_actor_turn = "player"
-            self.update_attack_buttons_mission()
-            embed = self.create_current_embed(
-                description=f"Bot hat **{bot_attack_name}** verwendet! Dein HP: {self.player_hp}\nDu bist wieder an der Reihe!",
-            )
-
-            if message is not None:
-                await interaction.followup.edit_message(message.id, embed=embed, view=self)
-                await self.persist_session(interaction.channel, status="active", battle_message=message)
-            else:
-                await interaction.followup.send(embed=embed, view=self, ephemeral=True)
+        forced_landing_attack = self.resolve_forced_landing_if_due(actor_id, effect_events)
+        forced_maestro_attack = self._forced_maestro_execute_attack(effect_events)
+        is_forced_landing = forced_landing_attack is not None and forced_maestro_attack is None
+        attack_index = -1
+        if forced_maestro_attack is not None:
+            attack = forced_maestro_attack
+        elif forced_landing_attack is not None:
+            attack = forced_landing_attack
         else:
-            # Bot hat keine Attacken verfügbar (alle auf Cooldown) - überspringe Bot-Zug
-            if self.airborne_pending_landing.get(self.user_id):
-                self._consume_airborne_evade_marker(self.user_id)
-            # v2.3.12: auch im Skip-Fall Bot-Cooldowns senken, damit gesperrte Specials wieder auftauen.
-            self.reduce_cooldowns_bot()
-            self.reduce_cooldowns_user()
-            # Zugende des Bots (kein Angriff verfügbar): Bot-Effekte verfallen lassen.
-            _consume_turn_end_decay_effects(self.active_effects, 0)
-            self._mission_actor_turn = "player"
-            self.update_attack_buttons_mission()
+            chosen_index = self._choose_enemy_attack_index(bot_attacks, standard_idx)
+            if chosen_index is None:
+                # Alle Attacken gesperrt: Der Zug verfällt, Abklingzeiten sinken trotzdem.
+                if self.airborne_pending_landing.get(defender_id):
+                    self._consume_airborne_evade_marker(defender_id)
+                self._end_enemy_turn()
+                if await self._finish_wave_if_over(interaction, message, attacker_id=actor_id):
+                    return None
+                return "🤖 Bot hat keine Attacken verfügbar! Du bist wieder an der Reihe!"
+            attack_index = chosen_index
+            attack = bot_attacks[attack_index]
 
-            # Safety: falls Bot/Spieler schon 0 HP hat, Welle beenden statt UI weiterlaufen zu lassen.
-            if self.bot_hp <= 0:
-                self.result = True
-                self.stop()
-                await self._complete_wave(
-                    interaction,
-                    message,
-                    won=True,
-                    detail_text=f"🏆 **Welle {self.wave_num} gewonnen!** Du hast **{self.bot_card['name']}** besiegt!",
-                )
-                return
-            if self.player_hp <= 0:
-                self.result = False
-                self.stop()
-                await self._complete_wave(
-                    interaction,
-                    message,
-                    won=False,
-                    detail_text=f"❌ **Welle {self.wave_num} verloren!** Der Bot hat dich besiegt.",
-                )
-                return
-
-            embed = self.create_current_embed(
-                description="🤖 Bot hat keine Attacken verfügbar! Du bist wieder an der Reihe!",
+        is_reload_action = bool(
+            attack_index >= 0 and attack.get("requires_reload") and self.is_reload_needed(actor_id, attack_index)
+        )
+        attack_name = str(attack.get("reload_name") or "Nachladen") if is_reload_action else attack["name"]
+        action_type = _attack_kind_label(
+            attack,
+            attacks=bot_attacks,
+            attack_index=attack_index,
+            is_reload_action=is_reload_action,
+            is_forced_landing=is_forced_landing,
+        )
+        outcome = self._resolve_attack_hit(
+            effect_events,
+            actor_id=actor_id,
+            defender_id=defender_id,
+            attack=attack,
+            attack_index=attack_index,
+            standard_index=standard_idx,
+            attack_name=str(attack_name),
+            context="mission_bot_attack",
+            is_reload_action=is_reload_action,
+            is_forced_landing=is_forced_landing,
+        )
+        self._mark_maestro_execute_if_needed(effect_events)
+        self._sync_maestro_execute_for_current_hp(effect_events)
+        self.round_counter += 1
+        confusion_applied = False
+        burning_duration_for_dynamic_cooldown: int | None = None
+        if not is_reload_action:
+            self.activate_delayed_defense_after_attack(
+                actor_id,
+                effect_events,
+                attack_landed=bool(outcome.hits and outcome.damage > 0),
             )
+            confusion_applied, burning_duration_for_dynamic_cooldown = self._apply_attack_effects(
+                effect_events,
+                actor_id=actor_id,
+                defender_id=defender_id,
+                attack=attack,
+                attack_index=attack_index,
+                attack_name=str(attack_name),
+                outcome=outcome,
+                is_forced_landing=is_forced_landing,
+            )
+        _record_last_special_attack(
+            self.last_special_attack,
+            actor_id=actor_id,
+            attack_index=attack_index,
+            attacks=bot_attacks,
+            attack=attack,
+            card_name=str(self.bot_card.get("name") or ""),
+            attack_name=str(attack_name),
+            is_reload_action=is_reload_action,
+            is_forced_landing=is_forced_landing,
+        )
+        self._finish_action(
+            effect_events,
+            actor_id=actor_id,
+            attack=attack,
+            attack_index=attack_index,
+            outcome=outcome,
+            is_reload_action=is_reload_action,
+            is_forced_landing=is_forced_landing,
+            burning_duration=burning_duration_for_dynamic_cooldown,
+        )
+        _prepend_action_context_events(
+            effect_events,
+            action_type=action_type,
+            actual_damage=outcome.damage,
+            miss_reason=outcome.miss_reason,
+            heal_amount=_extract_heal_amount_from_events(effect_events),
+            is_reload_action=is_reload_action,
+        )
 
-            if message is not None:
-                await interaction.followup.edit_message(message.id, embed=embed, view=self)
-                await self.persist_session(interaction.channel, status="active", battle_message=message)
-            else:
-                await interaction.followup.send(embed=embed, view=self, ephemeral=True)
+        # v2.3.5 (Req. 15): Spezialfähigkeit des Gegners/Bosses als eigene, fett markierte
+        # Zeile ganz oben hervorheben, wenn eine Nicht-Standard-Attacke mit Effekt/Heilung
+        # ausgelöst wurde – damit klar ist, WAS gerade passiert ist.
+        if (
+            not is_reload_action
+            and not bool(attack.get("is_standard_attack"))
+            and (bool(attack.get("effects")) or attack.get("heal") is not None)
+        ):
+            special_line = render_boss_special_activation(
+                str(self.bot_card.get("name") or ""),
+                str(attack_name or ""),
+                str(attack.get("info") or "").strip(),
+            )
+            if special_line:
+                effect_events.insert(0, special_line)
+
+        await self._log_mission_action(
+            effect_events,
+            actor_id=actor_id,
+            attack_name=str(attack_name),
+            outcome=outcome,
+            pre_effect_damage=pre_burn_total,
+            confusion_applied=confusion_applied,
+            player=interaction.user,
+        )
+        if self.airborne_pending_landing.get(defender_id):
+            self._consume_airborne_evade_marker(defender_id)
+        self._end_enemy_turn()
+        if await self._finish_wave_if_over(interaction, message, attacker_id=actor_id):
+            return None
+        return f"Bot hat **{attack_name}** verwendet! Dein HP: {self.player_hp}\nDu bist wieder an der Reihe!"
+
+    def _end_enemy_turn(self) -> None:
+        # v2.3.12: Abklingzeiten sinken in jedem Gegnerzug genau einmal, auch bei der
+        # Standardattacke und bei Betäubung. Sonst frieren Spezialfähigkeiten ein. Immer VOR
+        # dem Wellenende aufrufen: Der Stand geht in die nächste Welle mit.
+        self.reduce_cooldowns_bot()
+        self.reduce_cooldowns_user()
+        # Zugende des Gegners: seine turn-basierten Effekte verfallen (mirror PvP).
+        _consume_turn_end_decay_effects(self.active_effects, 0)
 
 # =========================
 # Owner/Dev Panel
@@ -15951,7 +14392,15 @@ async def _safe_send_channel(
             return None
     return None
 
-async def _fetch_channel_safe(channel_id: int | None):
+class DiscordUnavailable(Exception):
+    """Discord antwortet gerade nicht. Das heißt nicht, dass Kanal oder Nachricht weg sind."""
+
+
+_TEMPORARY_DISCORD_ERRORS = (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError, OSError)
+
+
+async def _fetch_channel_or_none(channel_id: int | None):
+    """``None`` = gibt es nicht mehr oder kein Zugriff. Bei Störungen ``DiscordUnavailable``."""
     if not channel_id:
         return None
     try:
@@ -15961,23 +14410,38 @@ async def _fetch_channel_safe(channel_id: int | None):
     except discord.Forbidden:
         logging.warning("Missing access while fetching channel %s", channel_id)
         return None
-    except discord.HTTPException:
-        logging.exception("Failed to fetch channel %s", channel_id)
-        return None
+    except _TEMPORARY_DISCORD_ERRORS as exc:
+        raise DiscordUnavailable(f"Kanal {channel_id}: {exc!r}") from exc
 
 
-async def _fetch_message_safe(channel: object, message_id: int | None) -> discord.Message | None:
-    if not message_id or channel is None or not hasattr(channel, "fetch_message"):
+async def _fetch_message_or_none(channel: object, message_id: int | None) -> discord.Message | None:
+    """``None`` = gibt es nicht mehr oder kein Zugriff. Bei Störungen ``DiscordUnavailable``."""
+    fetch_message = getattr(channel, "fetch_message", None)
+    if not message_id or fetch_message is None:
         return None
     try:
-        fetch_message = getattr(channel, "fetch_message")
         return await fetch_message(int(message_id))
     except discord.NotFound:
         return None
     except discord.Forbidden:
         logging.warning("Missing access while fetching message %s", message_id)
         return None
-    except discord.HTTPException:
+    except _TEMPORARY_DISCORD_ERRORS as exc:
+        raise DiscordUnavailable(f"Nachricht {message_id}: {exc!r}") from exc
+
+
+async def _fetch_channel_safe(channel_id: int | None):
+    try:
+        return await _fetch_channel_or_none(channel_id)
+    except DiscordUnavailable:
+        logging.exception("Failed to fetch channel %s", channel_id)
+        return None
+
+
+async def _fetch_message_safe(channel: object, message_id: int | None) -> discord.Message | None:
+    try:
+        return await _fetch_message_or_none(channel, message_id)
+    except DiscordUnavailable:
         logging.exception("Failed to fetch message %s", message_id)
         return None
 
@@ -16021,7 +14485,7 @@ def _split_text_chunks(text: str, chunk_size: int = 3800) -> list[str]:
 
 
 async def _send_basti_log_dm(log_text: str, *, context_lines: list[str], title: str = "Kampf-/Missionslog") -> None:
-    if not log_text.strip():
+    if not log_text.strip() and not any(line.strip() for line in context_lines):
         return
     user = bot.get_user(BASTI_USER_ID)
     if user is None:
@@ -16067,8 +14531,11 @@ async def _handle_durable_view_error(
     guild_name = interaction.guild.name if interaction.guild else "DM"
     channel_text = _channel_mention_or_fallback(channel)
     user_text = getattr(interaction.user, "mention", None) or f"<@{interaction.user.id}>"
+    # Ohne Traceback half die Meldung kaum, und ohne Kampf-Log ging gar keine raus,
+    # obwohl der Spieler las, Basti sei informiert.
+    traceback_text = "".join(traceback.format_exception(type(error), error, error.__traceback__))
     await _send_basti_log_dm(
-        battle_log_text,
+        "\n\n".join(part for part in (battle_log_text.strip(), traceback_text) if part),
         context_lines=[
             f"Fehler in View: {view_label}",
             f"Guild: {guild_name}",
@@ -16095,10 +14562,15 @@ async def _handle_durable_view_error(
             error_summary = f"{type(error).__name__}: {error}"
             if len(error_summary) > 400:
                 error_summary = error_summary[:397] + "..."
+            headline = (
+                "Der Kampf wurde durch einen Fehler unterbrochen."
+                if isinstance(view, BaseBattleView)
+                else "Da ist ein Fehler passiert."
+            )
             await _send_channel_message(
                 channel,
                 content=(
-                    f"{user_text} ⚠️ **Der Kampf wurde durch einen Fehler unterbrochen.**\n"
+                    f"{user_text} ⚠️ **{headline}**\n"
                     f"Was passiert ist (technisch):\n```\n{error_summary}\n```\n"
                     "Basti wurde mit den vollständigen Log-Details informiert. "
                     "Wenn du willst, nutze das Formular unten."
@@ -16124,6 +14596,7 @@ async def _maybe_register_durable_message(message: discord.Message | None, view:
         message_id=message.id,
         view_kind=view.durable_view_kind,
         payload=view.durable_payload(),
+        exclusive=view.durable_exclusive,
     )
     view.bind_durable_message(guild_id=guild.id, channel_id=channel_id, message_id=message.id)
 
@@ -16145,8 +14618,8 @@ async def _restore_fight_battle_view_from_session(session_id: int) -> DurableVie
     )
     view.restore_from_session_payload(payload)
     view.session_id = session_id
-    channel = bot.get_channel(int(session.get("channel_id", 0) or 0)) or await _fetch_channel_safe(int(session.get("channel_id", 0) or 0))
-    log_message = await _fetch_message_safe(channel, session.get("log_message_id"))
+    channel = bot.get_channel(int(session.get("channel_id", 0) or 0)) or await _fetch_channel_or_none(int(session.get("channel_id", 0) or 0))
+    log_message = await _fetch_message_or_none(channel, session.get("log_message_id"))
     if log_message is not None:
         view.battle_log_message = log_message
     return view
@@ -16171,8 +14644,8 @@ async def _restore_mission_battle_view_from_session(session_id: int) -> DurableV
     )
     view.restore_from_session_payload(payload)
     view.session_id = session_id
-    channel = bot.get_channel(int(session.get("channel_id", 0) or 0)) or await _fetch_channel_safe(int(session.get("channel_id", 0) or 0))
-    log_message = await _fetch_message_safe(channel, session.get("log_message_id"))
+    channel = bot.get_channel(int(session.get("channel_id", 0) or 0)) or await _fetch_channel_or_none(int(session.get("channel_id", 0) or 0))
+    log_message = await _fetch_message_or_none(channel, session.get("log_message_id"))
     if log_message is not None:
         view.battle_log_message = log_message
     return view
@@ -16209,6 +14682,7 @@ async def _restore_durable_view_instance(
             thread_id=int(payload.get("thread_id", 0) or 0) or None,
             thread_created=bool(payload.get("thread_created", False)),
             page=int(payload.get("page", 0) or 0),
+            request_id=int(payload.get("request_id", 0) or 0) or None,
         )
     if view_kind == VIEW_KIND_BATTLE:
         return await _restore_fight_battle_view_from_session(int(payload.get("session_id", 0) or 0))
@@ -16246,6 +14720,7 @@ async def _restore_durable_view_instance(
             is_admin=bool(payload.get("is_admin", False)),
             user_karten=[str(item) for item in _list_any(payload.get("user_karten"))],
             selected_base_name=str(payload.get("selected_base_name") or ""),
+            page=int(payload.get("page", 0) or 0),
         )
     if view_kind == VIEW_KIND_MISSION_PAUSE:
         return MissionPauseView(
@@ -16259,6 +14734,7 @@ async def _restore_durable_view_instance(
             [tuple(item) for item in _list_any(payload.get("user_karten")) if isinstance(item, list) and len(item) == 2],
             mission_state=_dict_str_any(payload.get("mission_state")),
             selected_base_name=str(payload.get("selected_base_name") or ""),
+            page=int(payload.get("page", 0) or 0),
         )
     if view_kind == VIEW_KIND_MISSION_ENCOUNTER_PREVIEW:
         return MissionEncounterPreviewView(
@@ -16277,38 +14753,110 @@ async def _restore_durable_view_instance(
         )
     if view_kind == VIEW_KIND_MISSION_BATTLE:
         return await _restore_mission_battle_view_from_session(int(payload.get("session_id", 0) or 0))
+    if view_kind == VIEW_KIND_MISSION_BOSS_REVIVE:
+        return MissionBossReviveView(
+            int(payload.get("user_id", 0) or 0),
+            _dict_str_any(payload.get("mission_state")),
+            cost=int(payload.get("cost", 0) or 0),
+            mode=str(payload.get("mode") or ""),
+        )
     return None
 
 
-async def _restore_durable_views() -> None:
-    rows = await list_durable_views()
-    for row in rows:
-        guild_id = int(row.get("guild_id", 0) or 0)
-        channel_id = int(row.get("channel_id", 0) or 0)
-        channel = bot.get_channel(channel_id) or await _fetch_channel_safe(channel_id)
-        if channel is None:
-            await delete_durable_view(guild_id=guild_id, channel_id=channel_id)
+_restored_message_ids: set[int] = set()
+
+
+async def _restore_durable_views(only: set[int] | None = None) -> int:
+    """Meldet gespeicherte Knöpfe wieder an. Liefert, wie viele wegen einer Störung noch fehlen."""
+    missing = 0
+    for row in await list_durable_views():
+        message_id = int(row.get("message_id", 0) or 0)
+        if message_id in _restored_message_ids or (only is not None and message_id not in only):
             continue
-        message = await _fetch_message_safe(channel, int(row.get("message_id", 0) or 0))
-        if message is None:
-            await delete_durable_view(guild_id=guild_id, channel_id=channel_id)
-            continue
-        payload = _dict_str_any(row.get("payload"))
+        try:
+            await _restore_durable_view_row(row)
+            _restored_message_ids.add(message_id)
+        except DiscordUnavailable as exc:
+            logging.warning("Knöpfe noch nicht wiederhergestellt: %s", exc)
+            missing += 1
+        except Exception:
+            # Eine kaputte Zeile darf die übrigen nicht aufhalten.
+            logging.exception("Failed to restore durable view for message %s", message_id)
+    await _restore_open_invites()
+    return missing
+
+
+async def _restore_durable_view_row(row: dict[str, Any]) -> None:
+    guild_id = int(row.get("guild_id", 0) or 0)
+    channel_id = int(row.get("channel_id", 0) or 0)
+    message_id = int(row.get("message_id", 0) or 0)
+    channel = bot.get_channel(channel_id) or await _fetch_channel_or_none(channel_id)
+    message = await _fetch_message_or_none(channel, message_id)
+    view = None
+    if message is not None:
         view = await _restore_durable_view_instance(
             guild_id=guild_id,
             channel=channel,
             view_kind=str(row.get("view_kind") or ""),
-            payload=payload,
+            payload=_dict_str_any(row.get("payload")),
         )
-        if view is None:
-            await delete_durable_view(guild_id=guild_id, channel_id=channel_id)
-            continue
-        view.bind_durable_message(guild_id=guild_id, channel_id=channel_id, message_id=message.id)
-        bot.add_view(view, message_id=message.id)
+    if message is None or view is None:
+        await delete_durable_view(message_id=message_id)
+        return
+    view.bind_durable_message(guild_id=guild_id, channel_id=channel_id, message_id=message.id)
+    bot.add_view(view, message_id=message.id)
+    await _redraw_restored_battle(view, message)
 
-async def resend_pending_requests() -> None:
+
+async def _redraw_restored_battle(view: ui.View, message: discord.Message) -> None:
+    """Startet der Bot mitten im Gegnerzug neu, blieben sonst dessen graue Knöpfe stehen."""
     try:
-        fight_rows = await get_pending_fight_requests()
+        if isinstance(view, MissionBattleView):
+            view.update_attack_buttons_mission()
+            embed = view.create_current_embed(description=game_ui_texts.KAMPF_NACH_NEUSTART)
+        elif isinstance(view, BattleView):
+            await view.update_attack_buttons()
+            embed = view._current_battle_embed(message.guild)
+        else:
+            return
+        await message.edit(embed=embed, view=view)
+    except Exception:
+        logging.warning("Kampf-Nachricht %s nach dem Neustart nicht neu gezeichnet", message.id, exc_info=True)
+
+
+async def _restore_open_invites() -> None:
+    """Offene Einladungen, deren Anmeldung in der alten Tabelle verdrängt wurde."""
+    try:
+        rows = await list_open_invites()
+    except Exception:
+        logging.exception("Offene Einladungen konnten nicht geladen werden")
+        return
+    for row in rows:
+        message_id = int(row["message_id"] or 0)
+        if not message_id or message_id in _restored_message_ids:
+            continue
+        view = InviteConfirmationView(int(row["id"]), need_admin_gate=bool(int(row["need_admin"] or 0)))
+        view.bind_durable_message(guild_id=int(row["guild_id"]), channel_id=int(row["channel_id"]), message_id=message_id)
+        bot.add_view(view, message_id=message_id)
+        _restored_message_ids.add(message_id)
+
+
+async def _expire_fight_request(request_id: int) -> None:
+    await claim_fight_request(request_id, "expired")
+    await _stop_challenge_reminder(request_id)
+
+
+async def resend_pending_requests(before: int | None = None) -> int:
+    """Meldet offene Herausforderungen und Missionen wieder an. Liefert, wie viele noch fehlen.
+
+    ``before``: nur Anfragen, die älter sind. Neuere haben ihre Knöpfe schon.
+    """
+    def _is_old(row) -> bool:
+        return before is None or int(row["created_at"] or 0) < before
+
+    missing = 0
+    try:
+        fight_rows = [row for row in await get_pending_fight_requests() if _is_old(row)]
     except Exception:
         logging.exception("Failed to load pending fight requests")
         fight_rows = []
@@ -16322,20 +14870,20 @@ async def resend_pending_requests() -> None:
             channel = None
             thread_id = row["thread_id"]
             if thread_id:
-                channel = guild.get_channel(int(thread_id)) or await _fetch_channel_safe(int(thread_id))
+                channel = guild.get_channel(int(thread_id)) or await _fetch_channel_or_none(int(thread_id))
             elif row["message_channel_id"]:
-                channel = guild.get_channel(int(row["message_channel_id"])) or await _fetch_channel_safe(int(row["message_channel_id"]))
+                channel = guild.get_channel(int(row["message_channel_id"])) or await _fetch_channel_or_none(int(row["message_channel_id"]))
             elif row["origin_channel_id"]:
-                channel = guild.get_channel(int(row["origin_channel_id"])) or await _fetch_channel_safe(int(row["origin_channel_id"]))
+                channel = guild.get_channel(int(row["origin_channel_id"])) or await _fetch_channel_or_none(int(row["origin_channel_id"]))
             if channel is None:
-                await claim_fight_request(request_id, "expired")
+                await _expire_fight_request(request_id)
                 continue
             if not await is_channel_allowed_ids(guild.id, getattr(channel, "id", None), getattr(channel, "parent_id", None)):
-                await claim_fight_request(request_id, "expired")
+                await _expire_fight_request(request_id)
                 continue
             sendable_channel = _coerce_sendable_channel(channel)
             if sendable_channel is None:
-                await claim_fight_request(request_id, "expired")
+                await _expire_fight_request(request_id)
                 continue
             view = ChallengeResponseView(
                 int(row["challenger_id"]),
@@ -16346,17 +14894,20 @@ async def resend_pending_requests() -> None:
                 thread_id=int(row["thread_id"]) if row["thread_id"] else None,
                 thread_created=bool(row["thread_created"]),
             )
-            existing_message = await _fetch_message_safe(channel, int(row["message_id"])) if row["message_id"] else None
+            existing_message = await _fetch_message_or_none(channel, int(row["message_id"])) if row["message_id"] else None
             if existing_message is not None:
                 await _maybe_register_durable_message(existing_message, view)
                 bot.add_view(view, message_id=existing_message.id)
                 continue
-            await claim_fight_request(request_id, "expired")
+            await _expire_fight_request(request_id)
+        except DiscordUnavailable as exc:
+            logging.warning("Herausforderung noch nicht wiederhergestellt: %s", exc)
+            missing += 1
         except Exception:
             logging.exception("Failed to resend fight request")
 
     try:
-        mission_rows = await get_pending_mission_requests()
+        mission_rows = [row for row in await get_pending_mission_requests() if _is_old(row)]
     except Exception:
         logging.exception("Failed to load pending mission requests")
         mission_rows = []
@@ -16368,10 +14919,12 @@ async def resend_pending_requests() -> None:
                 continue
             channel = None
             if row["channel_id"]:
-                channel = guild.get_channel(int(row["channel_id"])) or await _fetch_channel_safe(int(row["channel_id"]))
+                channel = guild.get_channel(int(row["channel_id"])) or await _fetch_channel_or_none(int(row["channel_id"]))
             if channel is None:
+                await claim_mission_request(int(row["id"]), "expired")
                 continue
             if not await is_channel_allowed_ids(guild.id, getattr(channel, "id", None), getattr(channel, "parent_id", None)):
+                await claim_mission_request(int(row["id"]), "expired")
                 continue
             sendable_channel = _coerce_sendable_channel(channel)
             if sendable_channel is None:
@@ -16394,15 +14947,20 @@ async def resend_pending_requests() -> None:
                 visibility=row["visibility"] or VISIBILITY_PRIVATE,
                 is_admin=bool(row["is_admin"]),
             )
-            existing_message = await _fetch_message_safe(channel, int(row["message_id"])) if row["message_id"] else None
+            existing_message = await _fetch_message_or_none(channel, int(row["message_id"])) if row["message_id"] else None
             if existing_message is not None:
                 await _maybe_register_durable_message(existing_message, view)
                 bot.add_view(view, message_id=existing_message.id)
                 continue
             msg = await sendable_channel.send(embed=embed, view=view)
+            await _maybe_register_durable_message(msg, view)
             await update_mission_request_message(int(row["id"]), msg.id, msg.channel.id)
+        except DiscordUnavailable as exc:
+            logging.warning("Missions-Anfrage noch nicht wiederhergestellt: %s", exc)
+            missing += 1
         except Exception:
             logging.exception("Failed to resend mission request")
+    return missing
 
 VISIBILITY_PUBLIC = "public"
 VISIBILITY_PRIVATE = "private"
@@ -16536,7 +15094,10 @@ async def _send_panel_message(
         kwargs["file"] = file
     if visibility != VISIBILITY_PUBLIC:
         if message_key.startswith("cmd:"):
-            if not await is_admin(interaction):
+            # Ohne eigene Einstellung bleiben Admin-Befehle öffentlich wie bisher. Wer aber
+            # ausdrücklich "nur sichtbar" einstellt, soll es auch bekommen.
+            explicit = await get_visibility_override(interaction.guild_id, message_key)
+            if explicit or not await is_admin(interaction):
                 kwargs["ephemeral"] = True
         else:
             kwargs["ephemeral"] = True
@@ -16789,7 +15350,7 @@ async def _post_dust_result_message(
 
     embed = discord.Embed(
         title=f"💎 {action_title}",
-        description="\n".join(lines),
+        description=join_lines_within(lines, 4000),
         color=embed_color,
     )
     # Übersicht-Field analog zu /karte-geben — visuell parallel halten,
@@ -17435,11 +15996,18 @@ class GiveCardConfirmView(RestrictedView):
 class GiveConfirmView(RestrictedView):
     """Generische Ja/Nein-Bestätigung mit anpassbarem Bestätigungs-Label."""
 
-    def __init__(self, requester_id: int, *, confirm_label: str = "✅ Jetzt vergeben"):
+    def __init__(
+        self,
+        requester_id: int,
+        *,
+        confirm_label: str = "✅ Jetzt vergeben",
+        confirmed_text: str = "✅ Bestätigt – verteile...",
+    ):
         super().__init__(timeout=120)
         self.requester_id = requester_id
         self.value: bool | None = None
         self.confirm_button.label = confirm_label
+        self.confirmed_text = confirmed_text
 
     @ui.button(label="✅ Jetzt vergeben", style=discord.ButtonStyle.success)
     async def confirm_button(self, interaction: discord.Interaction, button: ui.Button):
@@ -17448,7 +16016,7 @@ class GiveConfirmView(RestrictedView):
             return
         self.value = True
         self.stop()
-        await interaction.response.edit_message(content="✅ Bestätigt – verteile...", view=None)
+        await interaction.response.edit_message(content=self.confirmed_text, view=None)
 
     @ui.button(label="❌ Abbrechen", style=discord.ButtonStyle.danger)
     async def cancel_button(self, interaction: discord.Interaction, button: ui.Button):
@@ -17502,16 +16070,49 @@ async def send_health(interaction: discord.Interaction, visibility_key: str | No
     embed.add_field(name="Error Count", value=str(get_error_count()), inline=True)
     await _send_with_visibility(interaction, visibility_key, embed=embed)
 
+def _zip_database(source: Path) -> bytes:
+    """Stimmige Kopie der laufenden Datenbank als ZIP.
+
+    Einfach die Datei zu verschicken reicht nicht: Neue Buchungen stehen erst in
+    ``kartenbot.db-wal`` und fehlten dann in der Sicherung.
+    """
+    with tempfile.TemporaryDirectory(prefix="kartenbot-backup-") as folder:
+        target = Path(folder) / "kartenbot.db"
+        with closing(sqlite3.connect(source, timeout=10)) as live, closing(sqlite3.connect(target)) as copy:
+            live.backup(copy)
+        buffer = BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.write(target, "kartenbot.db")
+    return buffer.getvalue()
+
+
 async def send_db_backup(interaction: discord.Interaction, visibility_key: str | None = None):
     db_path = Path(DB_PATH)
     if not db_path.exists():
         await _send_with_visibility(interaction, visibility_key, content="DB-Datei nicht gefunden.")
         return
+    visibility = await get_message_visibility(interaction.guild_id, visibility_key or "db_backup")
+    await defer_interaction(interaction, ephemeral=visibility != VISIBILITY_PUBLIC)
+    try:
+        data = await asyncio.to_thread(_zip_database, db_path)
+    except Exception:
+        logging.exception("DB-Backup fehlgeschlagen")
+        await _send_with_visibility(interaction, visibility_key, content="❌ Das Backup konnte nicht erstellt werden. Details stehen im Log.")
+        return
+    size_text = f"{len(data) / 1_048_576:.1f} MB"
+    limit = int(getattr(interaction.guild, "filesize_limit", 0) or 10 * 1024 * 1024)
+    if len(data) > limit:
+        await _send_with_visibility(
+            interaction,
+            visibility_key,
+            content=f"❌ Das Backup ist mit {size_text} zu groß für Discord. Nutze die Sicherung auf der Website.",
+        )
+        return
     await _send_with_visibility(
         interaction,
         visibility_key,
-        content="DB-Backup:",
-        file=discord.File(str(db_path), filename=db_path.name),
+        content=f"DB-Backup ({size_text}, gepackt). Zum Zurückspielen entpacken.",
+        file=discord.File(BytesIO(data), filename=f"kartenbot_backup_{datetime.now():%Y-%m-%d_%H-%M}.zip"),
     )
 
 
@@ -17651,10 +16252,12 @@ async def send_configure_remove(interaction: discord.Interaction, visibility_key
         )
         await db.commit()
     logging.info("Configure remove channel: actor=%s guild=%s channel=%s", interaction.user.id, interaction.guild_id, interaction.channel_id)
-    await _send_with_visibility(
+    # Direkt antworten: _send_with_visibility schweigt in gesperrten Kanälen, und genau das
+    # ist dieser Kanal seit eben.
+    await send_interaction_response(
         interaction,
-        visibility_key,
-        content=f"🗑️ Entfernt: {_channel_mention_or_fallback(interaction.channel)}",
+        content=game_ui_texts.KANAL_ENTFERNT.format(kanal=_channel_mention_or_fallback(interaction.channel)),
+        ephemeral=True,
     )
 
 async def send_configure_list(interaction: discord.Interaction, visibility_key: str | None = None):
@@ -17884,11 +16487,28 @@ class DevActionSelect(ui.Select):
         action = self.values[0]
         await handle_dev_action(interaction, self.requester_id, action)
 
-class DevSearchView(RestrictedView):
+class DevSearchModal(RestrictedModal):
     def __init__(self, requester_id: int):
+        super().__init__(title="Dev-Tools durchsuchen")
+        self.requester_id = requester_id
+        self.term = ui.TextInput(label="Suchbegriff", placeholder="z. B. dust, reset, karte", max_length=40)
+        self.add_item(self.term)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        term = str(self.term.value or "").strip().lower()
+        matches = [(label, value) for label, value in DEV_ACTION_OPTIONS if term in f"{label} {value}".lower()]
+        if not matches:
+            await interaction.response.send_message(f"❌ Nichts gefunden für „{term}“.", ephemeral=True)
+            return
+        embed = discord.Embed(title="Dev-Tools Suche", description=f"{len(matches)} Treffer für „{term}“")
+        await _edit_panel_message(interaction, embed=embed, view=DevSearchView(self.requester_id, matches[:25]))
+
+
+class DevSearchView(RestrictedView):
+    def __init__(self, requester_id: int, matches: list[tuple[str, str]]):
         super().__init__(timeout=120)
         self.requester_id = requester_id
-        self.add_item(DevActionSelect(requester_id, placeholder="Tippe zum Suchen..."))
+        self.add_item(DevActionSelect(requester_id, matches, placeholder="Treffer wählen..."))
 
     @ui.button(label="Zurück", style=discord.ButtonStyle.secondary)
     async def back(self, interaction: discord.Interaction, button: ui.Button):
@@ -18127,7 +16747,10 @@ async def handle_dev_action(interaction: discord.Interaction, requester_id: int,
         await _send_with_visibility(
             interaction,
             "delete_user",
-            content=f"Wirklich alle Bot-Daten von {user_name} löschen?",
+            content=(
+                f"Wirklich alle Bot-Daten von {user_name} (`{user_id}`) löschen? Karten, Dust, Units, "
+                "Verstärkungen, Designs und Belohnungen sind dann endgültig weg."
+            ),
             view=view,
         )
         return
@@ -18367,16 +16990,9 @@ async def handle_dev_action(interaction: discord.Interaction, requester_id: int,
                 parts.append("❌ fehlgeschlagen: " + ", ".join(failed_names))
             line = f"{mention} — " + (" | ".join(parts) if parts else "_keine Änderung_")
             result_lines.append(line)
-        joined_lines = "\n".join(result_lines)
-        if len(joined_lines) > 4000:
-            joined_lines = joined_lines[:3990] + "\n…"
-        result_embed.add_field(
-            name=(
-                f"Übersicht (✅ {total_added} · "
-                f"⚠️ {total_skipped} · ❌ {total_failed})"
-            ),
-            value=joined_lines or "_keine_",
-            inline=False,
+        result_embed.description += (
+            f"\n\n**Übersicht (✅ {total_added} · ⚠️ {total_skipped} · ❌ {total_failed})**\n"
+            + join_lines_within(result_lines, 3800)
         )
         await _send_with_visibility(interaction, "grant_card", embed=result_embed)
         return
@@ -18387,6 +17003,19 @@ async def handle_dev_action(interaction: discord.Interaction, requester_id: int,
         card_name = await _select_card(interaction, "Karte auswählen:")
         if not card_name:
             return
+        # Bei mehreren Styles (Iron-Man) die wirklich vorhandenen anbieten.
+        owned_rows = exact_variant_names_with_amounts(await get_user_karten(user_id), card_name, cards=karten)
+        if not owned_rows:
+            await _send_with_visibility(interaction, "revoke_card", content=f"ℹ️ {user_name} hat **{card_name}** nicht.")
+            return
+        card_name = owned_rows[0][0]
+        if len(owned_rows) > 1:
+            variant_view = CardVariantSelectView(interaction.user.id, card_name, owned_rows)
+            await _send_ephemeral(interaction, content="Welcher Style?", view=variant_view)
+            await variant_view.wait()
+            if not variant_view.value:
+                return
+            card_name = str(variant_view.value)
         amount = await _select_number(interaction, "Anzahl wählen", [1, 2, 5, 10, 20, 50, 100])
         if not amount:
             return
@@ -18544,11 +17173,7 @@ class DevPanelView(RestrictedView):
         if interaction.user.id != self.requester_id:
             await interaction.response.send_message("Nicht dein Menü.", ephemeral=True)
             return
-        if len(DEV_ACTION_OPTIONS) > 25:
-            await interaction.response.send_message("Zu viele Optionen für die Suche. Nutze die Seiten.", ephemeral=True)
-            return
-        embed = discord.Embed(title="Dev-Tools Suche", description="Tippe im Auswahlfeld, um zu filtern.")
-        await _edit_panel_message(interaction, embed=embed, view=DevSearchView(self.requester_id))
+        await interaction.response.send_modal(DevSearchModal(self.requester_id))
 
     @ui.button(label="Zurück", style=discord.ButtonStyle.secondary, row=3)
     async def back(self, interaction: discord.Interaction, button: ui.Button):
@@ -18788,7 +17413,7 @@ class BotStatusSelect(ui.Select):
             SelectOption(label="🟢 Online", value="online"),
             SelectOption(label="🟡 Abwesend", value="idle"),
             SelectOption(label="🔴 Bitte nicht stören", value="dnd"),
-            SelectOption(label="? Unsichtbar", value="invisible"),
+            SelectOption(label="⚫ Unsichtbar", value="invisible"),
         ]
         super().__init__(placeholder="Wähle den neuen Bot-Status ...", min_values=1, max_values=1, options=options)
 

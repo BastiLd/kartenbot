@@ -87,6 +87,39 @@ async def find_existing_invite_pair(guild_id: int, user_a: int, user_b: int) -> 
         return dict(row) if row else None
 
 
+# Ab so vielen abgeschlossenen Einladungen muss ein Admin jede weitere freigeben.
+ADMIN_APPROVAL_FROM = 5
+
+
+async def was_already_invited(guild_id: int, invitee_id: int) -> bool:
+    """Hat diese Person auf dem Server schon einmal als Eingeladener gezählt?
+
+    Ohne diese Prüfung ließ sich dieselbe Person von beliebig vielen Mitgliedern
+    nacheinander „einladen“, und jedes Mal gab es Belohnungen.
+    """
+    async with db_context() as db:
+        cursor = await db.execute(
+            "SELECT 1 FROM invite_pending WHERE guild_id = ? AND invitee_id = ? AND status = 'completed' LIMIT 1",
+            (int(guild_id), int(invitee_id)),
+        )
+        return await cursor.fetchone() is not None
+
+
+async def cancel_invite_pending(pending_id: int, status: str = "cancelled") -> bool:
+    """Beendet eine offene Einladung ohne Belohnung. Das Paar ist danach wieder frei."""
+    async with db_context() as db:
+        cursor = await db.execute(
+            "UPDATE invite_pending SET status = ? WHERE id = ? AND status = 'pending'",
+            (str(status), int(pending_id)),
+        )
+        await db.execute(
+            "UPDATE invite_history SET status = ? WHERE pending_id = ? AND status = 'pending'",
+            (str(status), int(pending_id)),
+        )
+        await db.commit()
+        return cursor.rowcount == 1
+
+
 async def create_invite_pending(
     *,
     guild_id: int,
@@ -165,6 +198,14 @@ async def create_invite_pending(
         return pending_id, True
 
 
+async def list_open_invites() -> list[dict[str, Any]]:
+    async with db_context() as db:
+        cursor = await db.execute(
+            "SELECT id, guild_id, channel_id, message_id, need_admin FROM invite_pending WHERE status = 'pending'"
+        )
+        return [dict(row) for row in await cursor.fetchall()]
+
+
 async def set_invite_pending_message_id(pending_id: int, message_id: int) -> None:
     async with db_context() as db:
         await db.execute(
@@ -202,22 +243,15 @@ async def mark_invite_pending_flag(
         row = await cursor.fetchone()
         if row is None:
             return None
-        inviter_ok = int(row["inviter_ok"] or 0)
-        invitee_ok = int(row["invitee_ok"] or 0)
-        admin_ok = int(row["admin_ok"] or 0)
-        if inviter:
-            inviter_ok = 1
-        if invitee:
-            invitee_ok = 1
-        if admin:
-            admin_ok = 1
+        # Nur das eigene Häkchen setzen: Klicken zwei Leute gleichzeitig, ginge sonst eines
+        # verloren.
         await db.execute(
             """
             UPDATE invite_pending
-            SET inviter_ok = ?, invitee_ok = ?, admin_ok = ?
+            SET inviter_ok = MAX(inviter_ok, ?), invitee_ok = MAX(invitee_ok, ?), admin_ok = MAX(admin_ok, ?)
             WHERE id = ? AND status = 'pending'
             """,
-            (inviter_ok, invitee_ok, admin_ok, int(pending_id)),
+            (1 if inviter else 0, 1 if invitee else 0, 1 if admin else 0, int(pending_id)),
         )
         await db.commit()
         cursor = await db.execute("SELECT * FROM invite_pending WHERE id = ?", (int(pending_id),))
@@ -226,6 +260,11 @@ async def mark_invite_pending_flag(
 
 
 async def finalize_invite_pending_if_ready(pending_id: int, *, alpha_enabled: bool) -> dict[str, Any] | None:
+    """Schließt eine Einladung ab, sobald alle zugestimmt haben.
+
+    ``None``: Es fehlt noch eine Zustimmung. ``{"blocked": ...}``: Sie darf (noch) nicht
+    zählen, ``"needs_admin"`` oder ``"already_invited"``. Sonst die Belohnungen.
+    """
     _ = alpha_enabled
     async with db_context() as db:
         cursor = await db.execute(
@@ -237,72 +276,61 @@ async def finalize_invite_pending_if_ready(pending_id: int, *, alpha_enabled: bo
             return None
         if not int(row["inviter_ok"] or 0) or not int(row["invitee_ok"] or 0):
             return None
-        if int(row["need_admin"] or 0) and not int(row["admin_ok"] or 0):
+        admin_ok = bool(int(row["admin_ok"] or 0))
+        if int(row["need_admin"] or 0) and not admin_ok:
             return None
 
         inviter_id = int(row["inviter_id"])
         invitee_id = int(row["invitee_id"])
         invitee_is_admin = bool(int(row["invitee_is_admin"] or 0))
 
+        # Beides noch einmal prüfen: Beim Anlegen können viele Einladungen gleichzeitig
+        # offen sein, entscheidend ist der Stand beim Abschluss.
         cursor = await db.execute(
-            "SELECT completed_invites FROM invite_stats WHERE user_id = ?",
-            (inviter_id,),
+            "SELECT 1 FROM invite_pending WHERE guild_id = ? AND invitee_id = ? AND status = 'completed' LIMIT 1",
+            (int(row["guild_id"]), invitee_id),
         )
-        stat_row = await cursor.fetchone()
-        prior = int(stat_row[0] or 0) if stat_row else 0
-
-        completed_at = int(time.time())
-        # Alle Schreibvorgänge müssen gemeinsam gelten: schlägt einer fehl, wird der
-        # gesamte Block zurückgerollt, damit nicht z. B. der "completed"-Status gesetzt
-        # ist, die Statistik aber nicht hochgezählt wurde (inkonsistenter Zustand).
-        try:
-            u = await db.execute(
-                """
-                UPDATE invite_pending SET status = 'completed', completed_at = ?
-                WHERE id = ? AND status = 'pending'
-                AND inviter_ok = 1 AND invitee_ok = 1
-                AND (need_admin = 0 OR admin_ok = 1)
-                """,
-                (completed_at, int(pending_id)),
-            )
-            if u.rowcount != 1:
-                await db.rollback()
-                return None
-
-            await db.execute(
-                """
-                UPDATE invite_history
-                SET status = 'completed', completed_at = ?
-                WHERE pending_id = ? AND status = 'pending'
-                """,
-                (completed_at, int(pending_id)),
-            )
-
-            await db.execute(
-                """
-                INSERT INTO invite_stats (user_id, completed_invites)
-                VALUES (?, 1)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    completed_invites = completed_invites + 1
-                """,
-                (inviter_id,),
-            )
-            if not invitee_is_admin:
+        if await cursor.fetchone() is not None:
+            for table, column in (("invite_pending", "id"), ("invite_history", "pending_id")):
                 await db.execute(
-                    """
-                    INSERT OR REPLACE INTO user_daily (user_id, last_daily, used_invite)
-                    VALUES (
-                        ?,
-                        COALESCE((SELECT last_daily FROM user_daily WHERE user_id = ?), 0),
-                        1
-                    )
-                    """,
-                    (invitee_id, invitee_id),
+                    f"UPDATE {table} SET status = 'cancelled' WHERE {column} = ? AND status = 'pending'",  # noqa: S608
+                    (int(pending_id),),
                 )
             await db.commit()
-        except Exception:
-            await db.rollback()
-            raise
+            return {"blocked": "already_invited"}
+        cursor = await db.execute("SELECT completed_invites FROM invite_stats WHERE user_id = ?", (inviter_id,))
+        stat_row = await cursor.fetchone()
+        prior = int(stat_row[0] or 0) if stat_row else 0
+        if prior >= ADMIN_APPROVAL_FROM and not admin_ok:
+            await db.execute("UPDATE invite_pending SET need_admin = 1 WHERE id = ?", (int(pending_id),))
+            await db.commit()
+            return {"blocked": "needs_admin"}
+
+        completed_at = int(time.time())
+        await db.execute(
+            "UPDATE invite_pending SET status = 'completed', completed_at = ? WHERE id = ?",
+            (completed_at, int(pending_id)),
+        )
+        await db.execute(
+            "UPDATE invite_history SET status = 'completed', completed_at = ? WHERE pending_id = ? AND status = 'pending'",
+            (completed_at, int(pending_id)),
+        )
+        await db.execute(
+            """
+            INSERT INTO invite_stats (user_id, completed_invites) VALUES (?, 1)
+            ON CONFLICT(user_id) DO UPDATE SET completed_invites = completed_invites + 1
+            """,
+            (inviter_id,),
+        )
+        if not invitee_is_admin:
+            await db.execute(
+                """
+                INSERT INTO user_daily (user_id, used_invite) VALUES (?, 1)
+                ON CONFLICT(user_id) DO UPDATE SET used_invite = 1
+                """,
+                (invitee_id,),
+            )
+        await db.commit()
 
     # Belohnungen nach level_reward_config (seit v2.5.0): Der Einlader bekommt
     # je nach Anzahl ein Design oder Staub, der Eingeladene immer Staub.

@@ -168,14 +168,15 @@ async def claim_next() -> dict | None:
     await ensure_schema()
     async with db_context() as db:
         cursor = await db.execute(
-            "SELECT * FROM web_jobs WHERE status = 'pending' ORDER BY id LIMIT 1")
+            "SELECT * FROM web_jobs WHERE status = 'pending' AND cancel_requested = 0 "
+            "ORDER BY id LIMIT 1")
         row = await cursor.fetchone()
         if not row:
             return None
         job = _as_dict(row, cursor)
         cursor = await db.execute(
             "UPDATE web_jobs SET status = 'running', started_at = ?, updated_at = ? "
-            "WHERE id = ? AND status = 'pending'",
+            "WHERE id = ? AND status = 'pending' AND cancel_requested = 0",
             (_now(), _now(), job["id"]))
         await db.commit()
         if cursor.rowcount == 0:
@@ -202,6 +203,11 @@ async def reset_orphaned() -> int:
             "UPDATE web_jobs SET status = 'failed', error = ?, finished_at = ?, updated_at = ? "
             "WHERE status = 'running'", (hinweis, _now(), _now()))
         anzahl = cursor.rowcount or 0
+        # Abgebrochen, bevor der Bot sie geholt hat: claim_next lässt sie liegen,
+        # sie würden also ewig "warten" und neue Aufträge derselben Art blockieren.
+        await db.execute(
+            "UPDATE web_jobs SET status = 'cancelled', finished_at = ?, updated_at = ? "
+            "WHERE status = 'pending' AND cancel_requested = 1", (_now(), _now()))
         # Angefangene Analyse-Läufe genauso schliessen, sonst zeigt die
         # Oberfläche dauerhaft einen Lauf an, der nie zu Ende geht.
         await db.execute(

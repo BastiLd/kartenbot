@@ -4,18 +4,8 @@ import json
 import time
 from typing import Any
 
-from db import db_context, init_db
-
-
-_analytics_schema_ready = False
-
-
-async def _ensure_analytics_schema() -> None:
-    global _analytics_schema_ready
-    if _analytics_schema_ready:
-        return
-    await init_db()
-    _analytics_schema_ready = True
+from db import db_context
+from services.db import ensure_schema
 
 
 def _as_int(value: object) -> int:
@@ -56,7 +46,7 @@ async def log_event(
     attack_name: str | None = None,
     payload: dict[str, Any] | None = None,
 ) -> int:
-    await _ensure_analytics_schema()
+    await ensure_schema()
     payload_json = json.dumps(payload or {}, ensure_ascii=False, sort_keys=True)
     async with db_context() as db:
         cursor = await db.execute(
@@ -99,7 +89,7 @@ async def log_event(
 
 
 async def fetch_events() -> list[dict[str, Any]]:
-    await _ensure_analytics_schema()
+    await ensure_schema()
     async with db_context() as db:
         cursor = await db.execute(
             """

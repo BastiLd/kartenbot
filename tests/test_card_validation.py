@@ -2,7 +2,15 @@ import copy
 import unittest
 
 from karten import karten
-from services.card_validation import normalize_rarity_key, validate_cards
+from mission_enemies import all_mission_enemies
+from services.card_validation import (
+    ALLOWED_EFFECT_TYPES,
+    EFFECT_FIELDS,
+    MISSION_EFFECT_TYPES,
+    normalize_rarity_key,
+    validate_cards,
+    validate_mission_enemies,
+)
 
 
 def _make_valid_card() -> dict:
@@ -21,6 +29,59 @@ def _make_valid_card() -> dict:
             }
         ],
     }
+
+
+class BrokenCardTests(unittest.TestCase):
+    """Fehler, die im Kampf still untergehen: Die Fähigkeit wirkt nicht, und niemand merkt warum."""
+
+    KAPUTT = {
+        "Tippfehler im Feldnamen": {"cooldown_turn": 5},
+        "damage_reduction ohne percent": {"effects": [{"type": "damage_reduction", "target": "self", "turns": 2}]},
+        "damage_reduction mit 40 statt 0.4": {
+            "effects": [{"type": "damage_reduction", "target": "self", "percent": 40, "turns": 2}]},
+        "damage_reduction_flat ohne amount": {"effects": [{"type": "damage_reduction_flat", "target": "self", "turns": 1}]},
+        "heal ohne amount": {"effects": [{"type": "heal", "target": "self"}]},
+        "special_lock mit Text": {"effects": [{"type": "special_lock", "target": "enemy", "turns": "x"}]},
+        "blind ohne miss_chance": {"effects": [{"type": "blind", "target": "enemy"}]},
+        "blind mit altem Feldnamen": {
+            "effects": [{"type": "blind", "target": "enemy", "miss_chance": 0.5, "chance_value": 0.5}]},
+        "Nachteil ohne Dauer": {"outgoing_damage_penalty": {"amount": 5}},
+        "heal_chance 50 statt 0.5": {"heal": [1, 2], "heal_chance": 50},
+        "Abklingzeit-Regel mit Text": {"cooldown_overrides_by_final_damage": [{"threshold": "a"}]},
+        "Bedingung ohne Schaden": {"conditional_enemy_hp_below_pct": 0.5},
+        "zwei Standardangriffe": {"is_standard_attack": True},
+        "Grenze 20 statt 0.2": {"conditional_self_hp_below_pct": 20},
+        "mehr sichere Treffer als Treffer": {
+            "multi_hit": {"hits": 2, "hit_chance": 0.5, "per_hit_damage": [1, 2], "guaranteed_hits": 9}},
+        "Effekt nur für Missionsgegner": {"effects": [{"type": "cooldown_freeze", "target": "enemy", "turns": 1}]},
+    }
+
+    def _karte(self, **zweite) -> dict:
+        karte = _make_valid_card()
+        karte["attacks"][0]["is_standard_attack"] = True
+        karte["attacks"].append({"name": "Zweite", "damage": [5, 10], "info": "Test.", **zweite})
+        return karte
+
+    def test_ohne_fehler_keine_meldung(self) -> None:
+        self.assertEqual(validate_cards([self._karte()]), [])
+
+    def test_kaputte_karten_fallen_auf(self) -> None:
+        for name, felder in self.KAPUTT.items():
+            with self.subTest(name):
+                self.assertNotEqual(validate_cards([self._karte(**felder)]), [])
+
+    def test_fuenfte_attacke_waere_nie_benutzbar(self) -> None:
+        karte = self._karte()
+        karte["attacks"] += [{"name": f"Extra {i}", "damage": [1, 2], "info": "Test."} for i in range(3)]
+        self.assertIn("5 Attacken", " ".join(validate_cards([karte])))
+
+    def test_missionsgegner_sind_in_ordnung(self) -> None:
+        gegner = all_mission_enemies()
+        self.assertEqual(len(gegner), 20)
+        self.assertEqual(validate_mission_enemies(gegner), [])
+
+    def test_jeder_effekt_hat_eine_feldliste(self) -> None:
+        self.assertEqual(ALLOWED_EFFECT_TYPES | MISSION_EFFECT_TYPES, set(EFFECT_FIELDS))
 
 
 class CardValidationTests(unittest.TestCase):

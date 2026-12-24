@@ -19,6 +19,7 @@ import logging
 import re
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import discord
 
@@ -50,6 +51,8 @@ QUESTION_WORDS = re.compile(
     r"hilfe|hilft mir)\b", re.I
 )
 NIGHT_HOURS = range(0, 6)
+# Discord liefert UTC. „Nachts“ und die Heatmap meinen aber die Uhrzeit vor Ort.
+ORTSZEIT = ZoneInfo("Europe/Vienna")
 
 
 def word_pattern(words: list[str]) -> re.Pattern | None:
@@ -315,7 +318,7 @@ def _absorb(message: discord.Message, pro_nutzer: dict, antwort_netz: Counter,
     """Eine Nachricht auswerten. Der Text verlässt diese Funktion nicht."""
     s = pro_nutzer[message.author.id]
     text = message.content or ""
-    zeit = message.created_at
+    zeit = message.created_at.astimezone(ORTSZEIT)
 
     s["nachrichten"] += 1
     s["zeichen"] += len(text)
@@ -327,7 +330,7 @@ def _absorb(message: discord.Message, pro_nutzer: dict, antwort_netz: Counter,
     if zeit.hour in NIGHT_HOURS:
         s["nachts"] += 1
 
-    stempel = zeit.isoformat()
+    stempel = message.created_at.isoformat()
     if s["erste_nachricht"] is None or stempel < s["erste_nachricht"]:
         s["erste_nachricht"] = stempel
     if s["letzte_nachricht"] is None or stempel > s["letzte_nachricht"]:

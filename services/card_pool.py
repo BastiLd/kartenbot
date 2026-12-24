@@ -112,15 +112,18 @@ def random_gameplay_card(
     *,
     alpha_enabled: bool,
     context: str | None = None,
+    rng: random.Random | None = None,
 ) -> CardData:
+    """Zieht eine Karte. Mit eigenem ``rng`` kommt bei gleichem Startwert dieselbe heraus."""
+    source = rng or random
     pool = reward_runtime_cards(gameplay_cards(cards, alpha_enabled=alpha_enabled))
     if not pool:
         raise ValueError("No playable cards available for the current mode")
     weights = [card_effective_weight(context, c) for c in pool]
     total = sum(weights)
     if total <= 0:
-        return random.choice(pool)
-    r = random.uniform(0, total)
+        return source.choice(pool)
+    r = source.uniform(0, total)
     acc = 0.0
     for card, w in zip(pool, weights):
         acc += w

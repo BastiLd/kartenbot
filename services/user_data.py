@@ -9,6 +9,11 @@ from karten import karten
 from services.card_variants import base_card_name, build_runtime_card, has_exact_variant, normalize_owned_card_name
 from services.card_pool import random_gameplay_card
 
+# So viele Missionen darf ein Spieler pro Tag starten (Admins unbegrenzt).
+MISSIONEN_PRO_TAG = 2
+# Abstand zwischen zwei täglichen Belohnungen.
+TAEGLICH_ABSTAND_SEKUNDEN = 24 * 60 * 60
+
 
 def _berlin_midnight_epoch() -> int:
     now = datetime.now(ZoneInfo("Europe/Berlin"))
@@ -160,6 +165,34 @@ async def add_card_buff(user_id, card_name, buff_type, attack_number, buff_amoun
         await db.commit()
 
 
+async def add_card_buff_capped(user_id, card_name, buff_type, attack_number, buff_amount, *, max_total: int) -> bool:
+    """Wie :func:`add_card_buff`, aber nie über ``max_total`` hinaus. ``False`` = Grenze erreicht.
+
+    Die Grenze prüft derselbe Schreibbefehl, der auch bucht. Sonst ließe sie sich mit
+    mehreren gleichzeitig offenen /verbessern-Menüs überspringen.
+    """
+    normalized_card_name = base_card_name(card_name, cards=karten)
+    async with db_context() as db:
+        cursor = await db.execute(
+            """
+            INSERT INTO user_card_buffs (user_id, card_name, buff_type, attack_number, buff_amount)
+            SELECT ?, ?, ?, ?, ? WHERE ? <= ?
+            ON CONFLICT(user_id, card_name, buff_type, attack_number)
+            DO UPDATE SET
+                buff_amount = user_card_buffs.buff_amount + excluded.buff_amount,
+                created_at = CURRENT_TIMESTAMP
+            WHERE user_card_buffs.buff_amount + excluded.buff_amount <= ?
+            """,
+            (
+                user_id, normalized_card_name, buff_type, int(attack_number), int(buff_amount),
+                int(buff_amount), int(max_total),
+                int(max_total),
+            ),
+        )
+        await db.commit()
+        return cursor.rowcount == 1
+
+
 def _card_data_by_name(card_name: str) -> dict | None:
     return build_runtime_card(base_card_name(card_name, cards=karten), cards=karten)
 
@@ -201,6 +234,14 @@ def _attack_allows_damage_buff(attack: dict) -> bool:
     return max_damage > 0
 
 
+def _is_usable_damage_buff(card_name: str, attack_number: int) -> bool:
+    """Passt die gekaufte Schadens-Verstärkung (noch) zu dieser Attacke?"""
+    card_data = _card_data_by_name(card_name)
+    attacks = list(card_data.get("attacks", [])) if isinstance(card_data, dict) else []
+    attack_index = int(attack_number or 0) - 1
+    return 0 <= attack_index < len(attacks) and _attack_allows_damage_buff(attacks[attack_index])
+
+
 async def remove_invalid_damage_card_buffs(*, user_id: int | None = None, card_name: str | None = None) -> int:
     query = (
         "SELECT user_id, card_name, attack_number "
@@ -221,13 +262,7 @@ async def remove_invalid_damage_card_buffs(*, user_id: int | None = None, card_n
         for row in rows:
             current_card_name = str(row["card_name"] or "")
             attack_number = int(row["attack_number"] or 0)
-            card_data = _card_data_by_name(current_card_name)
-            attacks = list(card_data.get("attacks", [])) if isinstance(card_data, dict) else []
-            attack_index = attack_number - 1
-            if attack_index < 0 or attack_index >= len(attacks):
-                invalid_rows.append((int(row["user_id"] or 0), current_card_name, attack_number))
-                continue
-            if not _attack_allows_damage_buff(attacks[attack_index]):
+            if not _is_usable_damage_buff(current_card_name, attack_number):
                 invalid_rows.append((int(row["user_id"] or 0), current_card_name, attack_number))
         if invalid_rows:
             await db.executemany(
@@ -243,7 +278,6 @@ async def remove_invalid_damage_card_buffs(*, user_id: int | None = None, card_n
 
 async def get_card_buffs(user_id: int, card_name: str) -> list[tuple[str, int, int]]:
     normalized_card_name = base_card_name(card_name, cards=karten)
-    await remove_invalid_damage_card_buffs(user_id=user_id, card_name=normalized_card_name)
     async with db_context() as db:
         cursor = await db.execute(
             """
@@ -254,14 +288,13 @@ async def get_card_buffs(user_id: int, card_name: str) -> list[tuple[str, int, i
             (user_id, normalized_card_name),
         )
         rows = await cursor.fetchall()
-        return [
-            (
-                str(row[0] or ""),
-                int(row[1] or 0),
-                int(row[2] or 0),
-            )
-            for row in rows
-        ]
+    # Unpassende Verstärkungen nur ausblenden, nicht löschen: Der Spieler hat dafür
+    # bezahlt. Wird die Karte auf der Website zurückgeändert, gelten sie wieder.
+    return [
+        (str(row[0] or ""), int(row[1] or 0), int(row[2] or 0))
+        for row in rows
+        if str(row[0] or "") != "damage" or _is_usable_damage_buff(normalized_card_name, int(row[1] or 0))
+    ]
 
 
 async def add_karte(user_id, karten_name):
@@ -276,20 +309,10 @@ async def add_karte(user_id, karten_name):
 
 
 async def check_and_add_karte(user_id, karte):
-    normalized_name = normalize_owned_card_name(karte["name"], cards=karten)
-    async with db_context() as db:
-        cursor = await db.execute(
-            "SELECT COUNT(*) FROM user_karten WHERE user_id = ? AND karten_name = ?",
-            (user_id, normalized_name),
-        )
-        row = await cursor.fetchone()
-
-    if row and int(row[0] or 0) > 0:
-        await add_infinitydust(user_id, 1)
-        return False
-
-    await add_karte(user_id, normalized_name)
-    return True
+    if await add_exact_card_variant_once(user_id, karte["name"]):
+        return True
+    await add_infinitydust(user_id, 1)
+    return False
 
 
 async def add_karte_amount(user_id, karten_name, amount: int):
@@ -341,6 +364,7 @@ async def add_mission_reward(user_id, *, alpha_enabled: bool = True):
 
 
 async def get_mission_count(user_id):
+    """Wie viele Missionen heute schon gezählt wurden (ein Stand von gestern zählt als 0)."""
     today_start = _berlin_midnight_epoch()
 
     async with db_context() as db:
@@ -350,26 +374,81 @@ async def get_mission_count(user_id):
         )
         row = await cursor.fetchone()
 
-        if not row or row[1] is None or row[1] < today_start:
-            await db.execute(
-                "INSERT OR REPLACE INTO user_daily (user_id, mission_count, last_mission_reset) VALUES (?, 0, ?)",
-                (user_id, today_start),
-            )
-            await db.commit()
-            return 0
-        return row[0] or 0
+    if not row or row[1] is None or int(row[1]) < today_start:
+        return 0
+    return int(row[0] or 0)
 
 
-async def increment_mission_count(user_id):
-    today_start = _berlin_midnight_epoch()
+# In user_daily teilen sich drei Funktionen eine Zeile pro Spieler: die tägliche
+# Belohnung (last_daily), der Missionszähler und used_invite. Deshalb hier NIE
+# "INSERT OR REPLACE" benutzen: Das ersetzt die ganze Zeile und löscht die Werte
+# der anderen. Jede Funktion schreibt nur ihre eigenen Spalten.
+_MISSION_ZAEHLEN_SQL = """
+    INSERT INTO user_daily (user_id, mission_count, last_mission_reset) VALUES (?, 1, ?)
+    ON CONFLICT(user_id) DO UPDATE SET
+        mission_count = CASE
+            WHEN COALESCE(user_daily.last_mission_reset, 0) < excluded.last_mission_reset THEN 1
+            ELSE COALESCE(user_daily.mission_count, 0) + 1
+        END,
+        last_mission_reset = excluded.last_mission_reset
+"""
 
+
+async def claim_mission_slot(user_id: int, limit: int = MISSIONEN_PRO_TAG) -> bool:
+    """Verbraucht eine der heutigen Missionen. False = das Tageslimit ist erreicht.
+
+    Prüfen und Zählen passieren in einem einzigen Schreibbefehl. So kommt man auch
+    mit mehreren gleichzeitig offenen Missionen nicht über das Limit.
+    """
+    if int(limit) <= 0:
+        return False
     async with db_context() as db:
-        await db.execute(
-            "INSERT OR REPLACE INTO user_daily (user_id, mission_count, last_mission_reset) VALUES "
-            "(?, COALESCE((SELECT mission_count FROM user_daily WHERE user_id = ?), 0) + 1, ?)",
-            (user_id, user_id, today_start),
+        cursor = await db.execute(
+            _MISSION_ZAEHLEN_SQL
+            + """
+            WHERE COALESCE(user_daily.last_mission_reset, 0) < excluded.last_mission_reset
+               OR COALESCE(user_daily.mission_count, 0) < ?
+            """,
+            (user_id, _berlin_midnight_epoch(), int(limit)),
         )
         await db.commit()
+        return cursor.rowcount == 1
+
+
+async def release_mission_slot(user_id: int) -> None:
+    """Gibt eine gerade verbrauchte Mission zurück, weil sie gar nicht starten konnte."""
+    async with db_context() as db:
+        await db.execute(
+            "UPDATE user_daily SET mission_count = MAX(COALESCE(mission_count, 0) - 1, 0) "
+            "WHERE user_id = ? AND COALESCE(last_mission_reset, 0) >= ?",
+            (user_id, _berlin_midnight_epoch()),
+        )
+        await db.commit()
+
+
+async def claim_daily_reward(user_id: int, now: int, *, ignore_cooldown: bool = False) -> int:
+    """Beansprucht die tägliche Belohnung. 0 = beansprucht, sonst die Restzeit in Sekunden.
+
+    Ein einziger Schreibbefehl entscheidet, deshalb zahlt auch ein mehrfacher Klick
+    im selben Moment nur einmal aus.
+    """
+    now = int(now)
+    async with db_context() as db:
+        cursor = await db.execute(
+            """
+            INSERT INTO user_daily (user_id, last_daily) VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET last_daily = excluded.last_daily
+            WHERE ? OR COALESCE(user_daily.last_daily, 0) <= excluded.last_daily - ?
+            """,
+            (user_id, now, 1 if ignore_cooldown else 0, TAEGLICH_ABSTAND_SEKUNDEN),
+        )
+        await db.commit()
+        if cursor.rowcount == 1:
+            return 0
+        cursor = await db.execute("SELECT last_daily FROM user_daily WHERE user_id = ?", (user_id,))
+        row = await cursor.fetchone()
+    letzte = int(row[0] or 0) if row else 0
+    return max(1, letzte + TAEGLICH_ABSTAND_SEKUNDEN - now)
 
 
 async def get_team(user_id: int) -> list[int]:
@@ -410,20 +489,42 @@ async def has_exact_card_variant(user_id: int, karten_name: str) -> bool:
 
 
 async def add_exact_card_variant_once(user_id: int, karten_name: str) -> bool:
-    if await has_exact_card_variant(user_id, karten_name):
-        return False
-    await add_karte_amount(user_id, karten_name, 1)
-    return True
+    """Gibt die Karte, wenn der Spieler sie noch nicht hat. ``False`` = hatte er schon."""
+    normalized_name = normalize_owned_card_name(karten_name, cards=karten)
+    async with db_context() as db:
+        cursor = await db.execute(
+            "INSERT INTO user_karten (user_id, karten_name, anzahl) VALUES (?, ?, 1) "
+            "ON CONFLICT(user_id, karten_name) DO UPDATE SET anzahl = 1 WHERE COALESCE(user_karten.anzahl, 0) <= 0",
+            (user_id, normalized_name),
+        )
+        await db.commit()
+        return cursor.rowcount == 1
+
+
+# Alles, was einer Person gehört. Die Website führt dieselbe Liste (web/app/actions.py,
+# _USER_TABLES), tests/test_wirtschaft.py vergleicht beide.
+#
+# Bewusst NICHT dabei: invite_pending und invite_history. Sie verhindern, dass dieselbe
+# Einladung nach dem Löschen ein zweites Mal belohnt wird.
+USER_DATA_TABLES: tuple[tuple[str, str], ...] = (
+    ("user_karten", "user_id"),
+    ("user_teams", "user_id"),
+    ("user_daily", "user_id"),
+    ("user_infinitydust", "user_id"),
+    ("user_units", "user_id"),
+    ("user_card_buffs", "user_id"),
+    ("user_seen_channels", "user_id"),
+    ("user_designs", "user_id"),
+    ("user_design_wahl", "user_id"),
+    ("belohnungs_protokoll", "user_id"),
+    ("level_rueckfragen", "user_id"),
+    ("invite_stats", "user_id"),
+    ("tradingpost", "seller_id"),
+)
 
 
 async def delete_user_data(user_id: int) -> None:
     async with db_context() as db:
-        await db.execute("DELETE FROM user_karten WHERE user_id = ?", (user_id,))
-        await db.execute("DELETE FROM user_teams WHERE user_id = ?", (user_id,))
-        await db.execute("DELETE FROM user_daily WHERE user_id = ?", (user_id,))
-        await db.execute("DELETE FROM user_infinitydust WHERE user_id = ?", (user_id,))
-        await db.execute("DELETE FROM user_units WHERE user_id = ?", (user_id,))
-        await db.execute("DELETE FROM user_card_buffs WHERE user_id = ?", (user_id,))
-        await db.execute("DELETE FROM user_seen_channels WHERE user_id = ?", (user_id,))
-        await db.execute("DELETE FROM tradingpost WHERE seller_id = ?", (user_id,))
+        for table, column in USER_DATA_TABLES:
+            await db.execute(f"DELETE FROM {table} WHERE {column} = ?", (user_id,))  # noqa: S608
         await db.commit()

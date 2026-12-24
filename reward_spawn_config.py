@@ -146,14 +146,17 @@ def group_weight_for_card(context: str | None, base_card_name: str) -> float:
     for group_name, weights in groups_cfg.items():
         members = CARD_GROUPS.get(group_name, frozenset())
         if name in members:
-            mult *= float(weights.get(name, weights.get("*", 1.0)) or 1.0)
+            mult *= float(weights.get(name, weights.get("*", 1.0)))
     return max(mult, 0.0)
 
 
 def card_effective_weight(context: str | None, card: dict[str, Any]) -> float:
     # Endgewicht = Seltenheitsgewicht * (optional) Gruppengewicht.
+    # Nur eine Seltenheit, die gar nicht in der Liste steht, zählt 1. Eine eingetragene 0
+    # bedeutet "nie ziehen". Das Gewicht gilt je Karte, nicht je Seltenheit: Bei 29
+    # gewöhnlichen und 5 seltenen Karten ergibt 7:3 nur rund 7 % seltene.
     rarity = str(card.get("seltenheit") or "").strip() or COMMON
-    rw = rarity_weights_for_context(context)
-    base_w = float(rw.get(rarity, 1.0))
+    configured = CONTEXT_RARITY_WEIGHTS.get(_normalized_context(context)) or CONTEXT_RARITY_WEIGHTS["default"]
+    base_w = max(0.0, float(configured.get(rarity, 1.0)))
     base_name = str(card.get("name") or "").strip()
     return base_w * group_weight_for_card(context, base_name)

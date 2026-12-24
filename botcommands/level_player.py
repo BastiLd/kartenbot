@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import discord
 
-from level_reward_config import EINLADUNG_STUFEN, LEVEL_BELOHNUNGEN
+from level_reward_config import EINLADUNG_STAUB_SONST, EINLADUNG_STUFEN, LEVEL_BELOHNUNGEN
 from services import designs
 from services import level_rewards as lr
 
@@ -68,9 +68,18 @@ def einladungs_zeilen(anzahl: int) -> list[str]:
         haken = "✅" if int(anzahl or 0) >= stufe else "⬜"
         was = ", ".join(f.text() for f in lr.einladung_belohnungen(stufe))
         zeilen.append(f"{haken} **{stufe}**: {was}")
-    zeilen.append("⬜ Jede weitere Einladung: 5 Infinitydust")
+    zeilen.append(f"⬜ Jede weitere Einladung: {EINLADUNG_STAUB_SONST} Infinitydust")
     zeilen.append(f"\nDer Eingeladene bekommt jedes Mal **{lr.eingeladener_staub()} Infinitydust**.")
     return zeilen
+
+
+def belohnungs_uebersicht() -> str:
+    """Was es für Einladungen gibt, direkt aus level_reward_config (für /eingeladen)."""
+    zeilen = [f"**{stufe}. Einladung:** " + ", ".join(f.text() for f in lr.einladung_belohnungen(stufe))
+              for stufe in sorted(EINLADUNG_STUFEN)]
+    zeilen.append(f"**Jede andere:** {EINLADUNG_STAUB_SONST} Infinitydust")
+    zeilen.append(f"Der Eingeladene bekommt immer **{lr.eingeladener_staub()} Infinitydust**.")
+    return "\n".join(zeilen)
 
 
 async def level_anzeigen(interaction: discord.Interaction) -> discord.Embed:

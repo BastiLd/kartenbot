@@ -64,8 +64,8 @@ class FightCardSelectPaginationTests(unittest.IsolatedAsyncioTestCase):
         names = _distinct_base_card_names(5)
         view = self._make_view(names)
         self.assertEqual(view._page_count(), 1)
-        buttons = [c for c in view.children if isinstance(c, bot.ui.Button)]
-        self.assertEqual(buttons, [], "Bei wenigen Karten keine Blätter-Buttons")
+        buttons = [c.custom_id for c in view.children if isinstance(c, bot.ui.Button)]
+        self.assertEqual(buttons, ["fight_card_select:cancel"], "Bei wenigen Karten keine Blätter-Buttons")
 
 
 class ChallengerCardSelectPaginationTests(unittest.IsolatedAsyncioTestCase):

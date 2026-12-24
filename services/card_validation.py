@@ -52,6 +52,103 @@ ALLOWED_EFFECT_TYPES = frozenset(
         "stun",
     }
 )
+# Nur Gegner in Missionen benutzen diese Effekte, für Spielerkarten sind sie nicht gedacht.
+MISSION_EFFECT_TYPES = frozenset(
+    {
+        "cooldown_freeze",
+        "cooldown_increase",
+        "counter_flat",
+        "incoming_damage_multiplier",
+        "maestro_artifact",
+        "next_attack_damage_override",
+        "next_player_heal_negation",
+        "permanent_damage_boost",
+        "remove_enemy_defenses",
+    }
+)
+
+# Welche Felder der Bot je Effekt liest. Alles andere ist ein Tippfehler: Der Bot übergeht
+# es still, und die Fähigkeit wirkt dann nicht so, wie es auf der Karte steht.
+_COMMON_EFFECT_FIELDS = frozenset({"type", "target", "chance", "source", "turns", "uses"})
+# Wie bot._damage_boost_restriction: Der Bonus gilt nur für bestimmte Attacken.
+_BOOST_LIMIT_FIELDS = (
+    "allowed_attack_name", "allowed_attack_names", "only_attack", "only_attacks", "linked_attack", "linked_attacks",
+    "requires_attack", "requires_attacks", "bonus_attack_name", "bonus_attack_names", "only_standard", "standard_only",
+)
+EFFECT_FIELDS: dict[str, tuple[str, ...]] = {
+    "absorb_store": ("percent", "max_store"),
+    "airborne_two_phase": ("landing_attack", "landing_damage"),
+    "attack_heal": ("amount", "uses"),
+    "bleeding": ("damage", "duration"),
+    "blind": ("miss_chance",),
+    "burn_multiplier": ("multiplier", "uses"),
+    "burning": ("damage", "duration"),
+    "cap_damage": ("max_damage",),
+    "capped_damage_multiplier": ("max_bonus", "multiplier", "uses"),
+    "clear_negative_effects": (),
+    "cooldown_freeze": ("turns",),
+    "cooldown_increase": ("amount",),
+    "copy_last_enemy_special": ("fallback_damage",),
+    "counter_flat": ("damage", "only_special", "uses"),
+    "damage_boost": ("amount", "uses", *_BOOST_LIMIT_FIELDS),
+    "damage_multiplier": ("multiplier", "uses"),
+    "damage_reduction": ("percent", "turns"),
+    "damage_reduction_flat": ("amount", "counter", "turns"),
+    "damage_reduction_sequence": ("sequence",),
+    "delayed_defense_after_next_attack": ("counter", "defense"),
+    "disable_enemy_evade_and_block": ("turns",),
+    "disable_enemy_heal_if_bleeding": ("turns",),
+    "enemy_attack_self_damage": ("amount", "damage", "turns"),
+    "enemy_force_min_damage": ("turns",),
+    "enemy_next_attack_reduction_flat": ("amount", "turns"),
+    "enemy_next_attack_reduction_percent": ("percent", "turns"),
+    "enemy_next_special_self_damage": ("amount", "damage", "turns"),
+    "enemy_special_self_damage": ("amount", "damage", "turns"),
+    "evade": ("counter", "uses"),
+    "finisher_below_hp": ("threshold",),
+    "force_max": ("uses",),
+    "guaranteed_hit": ("uses",),
+    "heal": ("amount",),
+    "heal_curse": ("amount", "damage", "turns"),
+    "heal_from_target_dot": ("dot_type",),
+    "incoming_damage_bonus": ("amount", "turns"),
+    "incoming_damage_multiplier": ("multiplier", "uses"),
+    "increase_last_enemy_special_cooldown": ("amount",),
+    "increase_random_enemy_cooldown": ("amount",),
+    "interrupt_enemy_standard_or_heal_self": ("damage", "heal", "turns"),
+    "maestro_artifact": ("amount", "bonus_attack_name", "uses"),
+    "mix_heal_or_max": ("heal",),
+    "next_attack_damage_override": ("damage", "uses"),
+    "next_attack_flat_penalty": ("amount", "turns"),
+    "next_player_heal_negation": ("turns",),
+    "next_standard_damage_override": ("damage", "turns"),
+    "permanent_damage_boost": ("amount",),
+    "poison": ("damage", "duration"),
+    "random_pym_debuff": (),
+    "reactive_evolution": ("amount", "max_stacks"),
+    "reflect": ("flat", "reduce_percent", "reflect_ratio"),
+    "regen": ("heal", "turns"),
+    "remove_enemy_defenses": (),
+    "reset_own_cooldown": (),
+    "shield": ("break_counter", "hp", "max_hits", "stun_immunity"),
+    "special_lock": ("turns",),
+    "standard_lock": ("turns",),
+    "status_immunity": ("turns",),
+    "stun": (),
+}
+ALLOWED_ATTACK_FIELDS = frozenset(
+    {
+        "add_absorbed_damage", "bonus_damage_if_condition", "bonus_if_self_hp_below_pct", "bot_priority",
+        "button_color", "button_style", "conditional_enemy_hp_below_pct", "conditional_self_hp_below_pct",
+        "cooldown_from_burning_plus", "cooldown_overrides_by_final_damage", "cooldown_turns", "damage",
+        "damage_breakdown", "damage_if_condition", "effects", "guaranteed_hit_if_condition", "heal",
+        "heal_chance", "heal_if_condition", "heal_if_player_used_cd_last_round", "heal_if_self_hp_below_pct",
+        "ignore_defense", "ignore_shield", "info", "is_standard_attack", "lifesteal_ratio", "multi_hit", "name",
+        "outgoing_damage_penalty", "reduced_damage_if_player_hp_at_least", "reload_name", "requires_reload",
+        "self_damage", "unblockable",
+    }
+)
+MAX_ATTACKS_PER_CARD = 4  # So viele Knöpfe hat ein Kampf, weitere Attacken wären nie benutzbar.
 ALLOWED_RARITY_KEYS = frozenset({"common", "rare", "epic", "legendary"})
 ALLOWED_TARGETS = frozenset({"self", "enemy"})
 ALLOWED_DEFENSES = frozenset({"stealth", "evade"})
@@ -198,7 +295,12 @@ def _validate_non_empty_string(value, path: str, label: str, issues: list[str]) 
     return True
 
 
-def _validate_effect(effect, path: str, issues: list[str]) -> None:
+def _report_unknown_fields(data: dict, allowed, path: str, issues: list[str]) -> None:
+    for field in sorted(str(key) for key in data if key not in allowed):
+        issues.append(f"{path}: unbekanntes Feld '{field}' (Tippfehler?)")
+
+
+def _validate_effect(effect, path: str, issues: list[str], *, mission: bool = False) -> None:
     if not isinstance(effect, dict):
         issues.append(f"{path}: effect ist kein dict")
         return
@@ -207,9 +309,10 @@ def _validate_effect(effect, path: str, issues: list[str]) -> None:
     if not effect_type:
         issues.append(f"{path}: effect type fehlt")
         return
-    if effect_type not in ALLOWED_EFFECT_TYPES:
+    if effect_type not in ALLOWED_EFFECT_TYPES and not (mission and effect_type in MISSION_EFFECT_TYPES):
         issues.append(f"{path}: unbekannter effect type '{effect_type}'")
         return
+    _report_unknown_fields(effect, _COMMON_EFFECT_FIELDS | set(EFFECT_FIELDS[effect_type]), path, issues)
 
     target = effect.get("target")
     if target is not None and target not in ALLOWED_TARGETS:
@@ -252,8 +355,31 @@ def _validate_effect(effect, path: str, issues: list[str]) -> None:
     elif effect_type == "enemy_next_attack_reduction_percent":
         _validate_probability(effect.get("percent"), path, "percent", issues)
         _validate_int(effect.get("turns"), path, "turns", issues, minimum=1)
+    elif effect_type == "damage_reduction":
+        _validate_probability(effect.get("percent"), path, "percent (0.4 = 40 %)", issues)
+        _validate_int(effect.get("turns"), path, "turns", issues, minimum=1)
+    elif effect_type == "damage_reduction_flat":
+        _validate_amount_range(effect.get("amount"), path, "amount", issues, minimum=1)
+        _validate_int(effect.get("turns"), path, "turns", issues, minimum=1)
+    elif effect_type == "heal":
+        _validate_amount_range(effect.get("amount"), path, "amount", issues, minimum=1)
+    elif effect_type in {
+        "special_lock", "standard_lock", "disable_enemy_evade_and_block", "disable_enemy_heal_if_bleeding",
+        "enemy_force_min_damage", "cooldown_freeze", "next_player_heal_negation",
+    }:
+        _validate_int(effect.get("turns"), path, "turns", issues, minimum=1)
+    elif effect_type in {"cooldown_increase", "permanent_damage_boost"}:
+        _validate_int(effect.get("amount"), path, "amount", issues, minimum=1)
+    elif effect_type == "reactive_evolution":
+        _validate_int(effect.get("amount"), path, "amount", issues, minimum=1)
+        _validate_int(effect.get("max_stacks"), path, "max_stacks", issues, minimum=1)
+    elif effect_type == "counter_flat":
+        _validate_int(effect.get("damage"), path, "damage", issues, minimum=1)
+    elif effect_type == "incoming_damage_multiplier":
+        _validate_number(effect.get("multiplier"), path, "multiplier", issues, minimum=0.0)
     elif effect_type == "evade":
-        _validate_amount_range(effect.get("counter"), path, "counter", issues, minimum=0)
+        if effect.get("counter") is not None or not mission:
+            _validate_amount_range(effect.get("counter"), path, "counter", issues, minimum=0)
     elif effect_type == "guaranteed_hit":
         _validate_int(effect.get("uses"), path, "uses", issues, minimum=1)
     elif effect_type == "mix_heal_or_max":
@@ -311,7 +437,37 @@ def _validate_effect(effect, path: str, issues: list[str]) -> None:
             issues.append(f"{path}: dot_type ist ungueltig")
 
 
-def _validate_attack(attack, path: str, issues: list[str], seen_attack_names: dict[str, str]) -> None:
+def _validate_attack_conditions(attack: dict, path: str, issues: list[str]) -> None:
+    for field in ("heal_chance", "conditional_self_hp_below_pct", "heal_if_self_hp_below_pct"):
+        if attack.get(field) is not None:
+            _validate_probability(attack[field], path, field, issues)
+    if attack.get("conditional_enemy_hp_below_pct") is not None and attack.get("damage_if_condition") is None:
+        # Genau so machte „Kopfstoß“ lange 0 statt 25 Schaden.
+        issues.append(f"{path}: conditional_enemy_hp_below_pct braucht damage_if_condition, sonst ist der Schaden 0")
+    if attack.get("heal_if_self_hp_below_pct") is not None:
+        _validate_amount_range(attack.get("heal_if_condition"), path, "heal_if_condition", issues, minimum=1)
+
+    overrides = attack.get("cooldown_overrides_by_final_damage")
+    if overrides is not None:
+        if not isinstance(overrides, list):
+            issues.append(f"{path}: cooldown_overrides_by_final_damage ist keine Liste")
+        else:
+            for index, override in enumerate(overrides, start=1):
+                label = f"{path}.cooldown_override[{index}]"
+                data = override if isinstance(override, dict) else {}
+                _validate_int(data.get("threshold"), label, "threshold", issues, minimum=1)
+                _validate_int(data.get("turns"), label, "turns", issues, minimum=1)
+
+    penalty = attack.get("outgoing_damage_penalty")
+    if penalty is not None:
+        data = penalty if isinstance(penalty, dict) else {}
+        _validate_int(data.get("amount"), path, "outgoing_damage_penalty.amount", issues, minimum=1)
+        _validate_int(data.get("turns"), path, "outgoing_damage_penalty.turns", issues, minimum=1)
+
+
+def _validate_attack(
+    attack, path: str, issues: list[str], seen_attack_names: dict[str, str], *, mission: bool = False
+) -> None:
     if not isinstance(attack, dict):
         issues.append(f"{path}: attack ist kein dict")
         return
@@ -325,8 +481,10 @@ def _validate_attack(attack, path: str, issues: list[str], seen_attack_names: di
         else:
             seen_attack_names[normalized_name] = path
 
+    _report_unknown_fields(attack, ALLOWED_ATTACK_FIELDS, path, issues)
     _validate_amount_range(attack.get("damage"), path, "damage", issues, minimum=0)
     _validate_non_empty_string(attack.get("info"), path, "info", issues)
+    _validate_attack_conditions(attack, path, issues)
 
     cooldown_turns = attack.get("cooldown_turns")
     if cooldown_turns is not None:
@@ -419,6 +577,12 @@ def _validate_attack(attack, path: str, issues: list[str], seen_attack_names: di
         else:
             _validate_int(multi_hit.get("hits"), path, "multi_hit.hits", issues, minimum=1)
             _validate_probability(multi_hit.get("hit_chance"), path, "multi_hit.hit_chance", issues)
+            guaranteed_hits = multi_hit.get("guaranteed_hits")
+            if guaranteed_hits is not None and _validate_int(
+                guaranteed_hits, path, "multi_hit.guaranteed_hits", issues, minimum=0
+            ):
+                if _is_int(multi_hit.get("hits")) and guaranteed_hits > multi_hit["hits"]:
+                    issues.append(f"{path}: multi_hit.guaranteed_hits ist größer als multi_hit.hits")
             if _validate_amount_range(multi_hit.get("per_hit_damage"), path, "multi_hit.per_hit_damage", issues, minimum=0):
                 guaranteed_min_per_hit = multi_hit.get("guaranteed_min_per_hit")
                 if guaranteed_min_per_hit is not None and _validate_int(
@@ -439,7 +603,28 @@ def _validate_attack(attack, path: str, issues: list[str], seen_attack_names: di
             issues.append(f"{path}: effects ist keine Liste")
         else:
             for effect_index, effect in enumerate(effects, start=1):
-                _validate_effect(effect, f"{path}.effect[{effect_index}]", issues)
+                _validate_effect(effect, f"{path}.effect[{effect_index}]", issues, mission=mission)
+
+
+def _validate_attacks(attacks: list, path: str, issues: list[str], *, mission: bool = False) -> None:
+    if len(attacks) > MAX_ATTACKS_PER_CARD:
+        issues.append(f"{path}: {len(attacks)} Attacken, benutzbar sind nur die ersten {MAX_ATTACKS_PER_CARD}")
+    standards = sum(1 for attack in attacks if isinstance(attack, dict) and attack.get("is_standard_attack") is True)
+    if standards > 1:
+        issues.append(f"{path}: {standards} Standardangriffe, erlaubt ist einer")
+    seen_attack_names: dict[str, str] = {}
+    for attack_index, attack in enumerate(attacks, start=1):
+        _validate_attack(attack, f"{path}.{attack_index}", issues, seen_attack_names, mission=mission)
+
+
+def validate_mission_enemies(enemies) -> list[str]:
+    """Prüft die Attacken der Missionsgegner. Bild, Seltenheit usw. sind dort andere als bei Karten."""
+    issues: list[str] = []
+    for enemy in enemies:
+        name = str(enemy.get("name") or "?")
+        _validate_int(enemy.get("hp"), name, "hp", issues, minimum=1)
+        _validate_attacks(list(enemy.get("attacks") or []), name, issues, mission=True)
+    return issues
 
 
 DESIGN_IMAGE_FIELDS = ("bild_2", "bild_3")
@@ -523,8 +708,6 @@ def validate_cards(cards) -> list[str]:
             issues.append(f"{path}: attacks ist leer")
             continue
 
-        seen_attack_names: dict[str, str] = {}
-        for attack_index, attack in enumerate(attacks, start=1):
-            _validate_attack(attack, f"{path}.{attack_index}", issues, seen_attack_names)
+        _validate_attacks(attacks, path, issues)
 
     return issues

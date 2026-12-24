@@ -623,14 +623,18 @@ def apply_regen_tick(
     hp_by_player: dict[int, int],
     max_hp_by_player: dict[int, int],
     player_id: int,
+    *,
+    blocked: bool = False,
 ) -> int:
+    """Regeneration am Zugbeginn. Mit ``blocked`` vergeht die Runde, ohne zu heilen."""
     total = 0
     remove: list[dict] = []
     for effect in active_effects.get(player_id, []):
         if effect.get("type") != "regen":
             continue
-        heal = _roll_amount(effect.get("heal", 0))
-        total += heal_player(hp_by_player, max_hp_by_player, player_id, heal)
+        if not blocked:
+            heal = _roll_amount(effect.get("heal", 0))
+            total += heal_player(hp_by_player, max_hp_by_player, player_id, heal)
         effect["duration"] = int(effect.get("duration", 0) or 0) - 1
         if effect["duration"] <= 0:
             remove.append(effect)
