@@ -44,8 +44,10 @@ die wie Programmfehler aussehen, aber keine sind.**
 
 1. **Bot** — im Bot-Manager von GitHub holen, **neu starten**.
 2. **Backend** — Portainer → Stacks → `kartenbot-web` → *Update the stack*.
-3. **Oberfläche** — `web/static/` als ZIP packen, in WebHafen hochladen
-   („Ordner vorher leeren"), dann Strg+F5.
+3. **Oberfläche** — `web/static/` als ZIP packen, in WebHafen über „ZIP
+   hochladen" auswählen und **beide Fragen mit OK** bestätigen (entpacken,
+   Ordner vorher leeren), dann Strg+F5. Wer bei der ersten Frage abbricht,
+   hat die ZIP nur als Datei daneben liegen und sieht weiter die alte Seite.
 
 Zum Nachsehen, ob der Push angekommen ist: Im Bot-Manager steht unter
 *Settings* der **Remote commit**. Steht dort nicht der neueste Commit, hilft
@@ -377,6 +379,12 @@ an Ort und Stelle geändert werden. `bot.py` legt einen `CardCatalog` darum,
 und der macht eine **flache Kopie**: Die Liste zu *ersetzen* käme dort nicht
 an, die Objekte zu *ändern* schon. Im Bot heißt die Liste `RAW_KARTEN`, nicht
 `karten`.
+
+**Fehler 502 auf der Anmeldeseite** kommt vom WebHafen, nicht vom Programm:
+Er erreicht das Backend nicht. Entweder läuft der Container `kartenbot-web`
+nicht, oder das API-Ziel der Website ist falsch. Zum Eingrenzen
+`http://192.168.68.10:8090/api/health` öffnen — antwortet das, liegt es am
+API-Ziel.
 
 **Die Versionsnummer steht an vier Stellen**: `web/VERSION`,
 `OBERFLAECHE_VERSION` in `app.js` und zweimal hinter `?v=` in `index.html`.

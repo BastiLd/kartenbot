@@ -88,6 +88,19 @@ async function kopiere(text) {
 
 /** Zentrale Stelle für alle Anfragen ans Backend.
  *  Fehler kommen als verständlicher deutscher Text zurück, nie als Code. */
+/* Vor dem Backend steht der WebHafen. Antwortet er selbst, hilft eine
+   Fehlernummer niemandem - nur der Hinweis, wo man nachsehen muss. */
+function ohneBackend(status) {
+  if (status === 502 || status === 504) {
+    return 'Das Backend antwortet nicht. Prüfe in Portainer, ob „kartenbot-web“ läuft. '
+      + 'Läuft es, stimmt im WebHafen das API-Ziel nicht.';
+  }
+  if (status === 404 || status === 405) {
+    return 'Im WebHafen fehlt bei dieser Website das API-Ziel, also die Adresse des Backends.';
+  }
+  return '';
+}
+
 async function api(pfad, optionen = {}) {
   const einstellungen = { credentials: 'same-origin', headers: {}, ...optionen };
   if (einstellungen.json !== undefined) {
@@ -116,7 +129,10 @@ async function api(pfad, optionen = {}) {
     // weder für den Benutzer noch für den, der es reparieren soll.
     const wo = String(pfad).split('?')[0];
     const roh = (text || '').trim().slice(0, 160);
+    // Das Backend selbst schreibt immer etwas dazu. Eine leere Antwort kommt
+    // von davor.
     throw new Error((daten && (daten.error || daten.detail))
+      || (!roh && ohneBackend(antwort.status))
       || `Fehler ${antwort.status} bei ${wo}${roh ? ` — ${roh}` : ''}`);
   }
   return daten;

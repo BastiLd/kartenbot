@@ -160,6 +160,8 @@ select:focus-visible, textarea:focus-visible {
   color: var(--red); font-size: .9rem; text-align: left;
 }
 .gate-tier { margin-top: 18px; font-size: .82rem; color: var(--muted); }
+.gate-tier:empty { display: none; }
+#gateStepPassword { display: grid; gap: 16px; text-align: left; }
 
 /* ----------------------------------------------------------------- Aufbau */
 .layout { display: flex; min-height: 100vh; }
