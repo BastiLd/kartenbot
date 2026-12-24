@@ -16,10 +16,12 @@ services:
       # Optional: Bot-Token für die Auflösung von User-/Gilden-Namen (read-only genutzt)
       BOT_TOKEN: ${BOT_TOKEN:-}
     volumes:
-      # DB + Log des Bots read-write mounten (Admin-Aktionen schreiben in die DB).
-      # Auf ZimaOS die Pfade an den Bot-Datenordner anpassen.
-      - ../kartenbot.db:/data/kartenbot.db
-      - ../kartenbot.db-wal:/data/kartenbot.db-wal
-      - ../kartenbot.db-shm:/data/kartenbot.db-shm
-      - ../bot.log:/data/bot.log:ro
+      # Der GANZE Arbeitsordner des Bots, nicht einzelne Dateien: SQLite löscht
+      # kartenbot.db-wal und -shm beim sauberen Schließen. Einzeln eingebunden
+      # legt Docker beim nächsten Start VERZEICHNISSE mit diesen Namen an, und
+      # der Bot kann die Datenbank nicht mehr öffnen.
+      #
+      # KARTENBOT_DIR ist der Ordner mit bot.py und kartenbot.db (wie in
+      # web/docker-compose.yml). Ohne Angabe gilt der übergeordnete Ordner.
+      - ${KARTENBOT_DIR:-..}:/data
     restart: unless-stopped

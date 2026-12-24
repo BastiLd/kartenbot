@@ -14,7 +14,7 @@ from __future__ import annotations
 import time
 
 from .cards import is_known_card, normalize_card_name
-from .database import DashboardDBError, fetch_all, write_connection
+from .database import DashboardDBError, fetch_all, fetch_one, read_connection, write_connection
 
 ACTOR = "dashboard"
 
@@ -252,6 +252,11 @@ def close_thread(thread_id: int, delete_discord: bool) -> dict:
     """Markiert einen verwalteten Thread als gelöscht; optional wird der
     Thread auch wirklich in Discord gelöscht (braucht BOT_TOKEN + Rechte)."""
     thread_id = int(thread_id)
+    # Vor dem Löschen in Discord prüfen: Ein 404 von dort heißt nur „gibt es nicht“
+    # und sähe bei einer falschen ID sonst wie ein Erfolg aus.
+    with read_connection() as con:
+        if not fetch_one(con, "SELECT thread_id FROM managed_threads WHERE thread_id = ?", (thread_id,)):
+            raise DashboardDBError(f"Thread {thread_id} nicht gefunden. Es wurde nichts geschlossen.")
     discord_status = None
     if delete_discord:
         from .names import discord_request, enabled

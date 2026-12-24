@@ -75,9 +75,27 @@ def table_exists(con: sqlite3.Connection, name: str) -> bool:
     return row is not None
 
 
+# Spalten mit Discord-IDs. Wie in web/app/database.py; nur session_id fehlt, das ist
+# hier eine kleine laufende Nummer.
+_ID_SPALTEN = ("user_id", "guild_id", "channel_id", "thread_id", "actor_id", "target_id",
+               "actor_user_id", "target_user_id", "message_id", "inviter_id", "invitee_id",
+               "active_player_id", "challenger_id", "challenged_id", "seller_id")
+
+
+def _ids_als_text(zeile: dict) -> dict:
+    """Discord-IDs als Text ausliefern: JavaScript rundet so große Zahlen, und mit
+    der gerundeten ID trifft eine Aktion den falschen Eintrag. Die 0 („niemand“)
+    bleibt eine Zahl, damit die Oberfläche sie weiter als leer erkennt."""
+    for spalte in _ID_SPALTEN:
+        wert = zeile.get(spalte)
+        if isinstance(wert, int) and wert:
+            zeile[spalte] = str(wert)
+    return zeile
+
+
 def fetch_all(con: sqlite3.Connection, sql: str, params: tuple = ()) -> list[dict]:
     try:
-        return [dict(r) for r in con.execute(sql, params).fetchall()]
+        return [_ids_als_text(dict(r)) for r in con.execute(sql, params).fetchall()]
     except sqlite3.OperationalError as exc:
         # Robust gegen fehlende Tabellen/Spalten in älteren DB-Ständen.
         msg = str(exc).lower()

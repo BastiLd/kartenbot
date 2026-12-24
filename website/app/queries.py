@@ -522,7 +522,7 @@ def user_full(user_id: int) -> dict:
         if row["created_at"]:
             by_day[_day_text(row["created_at"])] += 1
         etype = row["event_type"]
-        is_actor = row["actor_user_id"] == user_id
+        is_actor = str(row["actor_user_id"]) == str(user_id)
         if etype == "command_used" and is_actor and row["command_name"]:
             commands[row["command_name"]] += 1
         elif etype == "attack_used" and is_actor:

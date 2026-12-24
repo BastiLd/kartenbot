@@ -30,7 +30,7 @@ def _verify(token: str) -> bool:
     except (ValueError, AttributeError):
         return False
     expected = hmac.new(config.SESSION_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(mac, expected):
+    if not hmac.compare_digest(mac.encode("utf-8", "surrogatepass"), expected.encode()):
         return False
     return expires > int(time.time())
 
@@ -42,7 +42,9 @@ def admin_enabled() -> bool:
 def check_password(password: str) -> bool:
     if not admin_enabled():
         return False
-    return hmac.compare_digest(str(password or ""), str(config.DASHBOARD_PASSWORD))
+    # Als Bytes vergleichen: Bei Text mit Umlauten bricht compare_digest ab.
+    return hmac.compare_digest(str(password or "").encode("utf-8", "surrogatepass"),
+                               str(config.DASHBOARD_PASSWORD).encode("utf-8", "surrogatepass"))
 
 
 def create_session(response: Response) -> None:

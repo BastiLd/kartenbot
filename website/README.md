@@ -72,9 +72,17 @@ Log-Heuristik zurück (letzter Log-Eintrag/Analytics-Event < 15 min).
 docker compose -f website/docker-compose.yml up -d --build
 ```
 
-Der Container mountet `kartenbot.db` (+ WAL/SHM) read-write (für Admin-Aktionen) und
-`bot.log` read-only nach `/data/`. Auf ZimaOS die Volume-Pfade in
-`website/docker-compose.yml` an den Datenordner des Bots anpassen.
+Der Container bindet den **ganzen Arbeitsordner des Bots** (den mit `bot.py` und
+`kartenbot.db`) nach `/data` ein, mit Schreibrechten für die Admin-Aktionen. Auf ZimaOS
+den Pfad mit `KARTENBOT_DIR` angeben, zum Beispiel in `website/.env`:
+
+```
+KARTENBOT_DIR=/DATA/AppData/kartenbot
+```
+
+Nicht einzelne Dateien einbinden: SQLite löscht `kartenbot.db-wal` und `-shm` beim
+Schließen, und Docker legt dann beim nächsten Start Ordner mit diesen Namen an. Der Bot
+kann die Datenbank danach nicht mehr öffnen.
 
 ## Env-Variablen
 
