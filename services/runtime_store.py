@@ -106,39 +106,25 @@ async def save_active_session(
     payload: dict[str, Any],
     session_id: int | None = None,
 ) -> int:
-    now = int(time.time())
+    # Ohne Nummer entsteht eine neue Zeile. Mit Nummer wird sie überschrieben, oder neu angelegt,
+    # falls sie fehlt: „Aufräumen“ auf der Website löscht auch pausierte Missionen. Spielt jemand
+    # weiter, wäre der Kampf sonst nach dem nächsten Neustart weg.
     async with db_context() as db:
-        if session_id is None:
-            cursor = await db.execute(
-                """
-                INSERT INTO active_sessions (
-                    kind, guild_id, channel_id, thread_id, battle_message_id, log_message_id, status, payload_json, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    kind,
-                    guild_id,
-                    channel_id,
-                    thread_id,
-                    battle_message_id,
-                    log_message_id,
-                    status,
-                    json.dumps(payload, ensure_ascii=True),
-                    now,
-                ),
-            )
-            await db.commit()
-            return int(cursor.lastrowid or 0)
-
-        await db.execute(
+        cursor = await db.execute(
             """
-            UPDATE active_sessions
-            SET kind = ?, guild_id = ?, channel_id = ?, thread_id = ?, battle_message_id = ?, log_message_id = ?,
-                status = ?, payload_json = ?, updated_at = ?
-            WHERE session_id = ?
+            INSERT INTO active_sessions (
+                session_id, kind, guild_id, channel_id, thread_id, battle_message_id, log_message_id,
+                status, payload_json, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                kind = excluded.kind, guild_id = excluded.guild_id, channel_id = excluded.channel_id,
+                thread_id = excluded.thread_id, battle_message_id = excluded.battle_message_id,
+                log_message_id = excluded.log_message_id, status = excluded.status,
+                payload_json = excluded.payload_json, updated_at = excluded.updated_at
             """,
             (
+                session_id,
                 kind,
                 guild_id,
                 channel_id,
@@ -147,12 +133,11 @@ async def save_active_session(
                 log_message_id,
                 status,
                 json.dumps(payload, ensure_ascii=True),
-                now,
-                session_id,
+                int(time.time()),
             ),
         )
         await db.commit()
-    return int(session_id or 0)
+    return int(session_id or cursor.lastrowid or 0)
 
 
 async def get_active_session(session_id: int) -> dict[str, Any] | None:

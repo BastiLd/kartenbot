@@ -247,6 +247,19 @@ class LaufenderKampfTests(MitEigenerDatenbank):
         self.assertFalse(await runtime_store.patch_active_session_payload(nummer, {"ui_needs_resend": True}))
         self.assertEqual((await runtime_store.get_active_session(nummer))["status"], "completed")
 
+    async def test_auf_der_website_aufgeraeumt_und_trotzdem_weitergespielt(self) -> None:
+        """Live-Betrieb löscht Sitzungen, die einen Tag stillstehen, auch pausierte Missionen."""
+        nummer, andere = await self._sitzung(), await self._sitzung()
+        await self.schreibe("DELETE FROM active_sessions WHERE session_id = ?", nummer)
+        gleiche = await runtime_store.save_active_session(
+            session_id=nummer, kind="mission", guild_id=SERVER, channel_id=KANAL, thread_id=KANAL,
+            battle_message_id=1, log_message_id=2, status="active", payload={"player_hp": 60},
+        )
+        self.assertEqual(gleiche, nummer)
+        stand = await runtime_store.get_active_session(nummer)
+        self.assertEqual((stand["kind"], stand["status"], stand["payload"]), ("mission", "active", {"player_hp": 60}))
+        self.assertEqual((await runtime_store.get_active_session(andere))["payload"]["player1_hp"], 100)
+
 
 class ErinnerungTests(MitEigenerDatenbank):
     async def _kampf(self) -> afk_tracker.AfkState:
